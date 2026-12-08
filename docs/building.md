@@ -18,6 +18,8 @@ Without reportlab installed, prefix each with `uv run --with reportlab --with pi
 
 ## Flashing
 
+`bash flash.sh [c3|c6]` does the steps below from the command line. It skips the ESP32 core update when the core is already installed; `bash flash.sh --update [c3|c6]` (or `FLASHBEE_UPDATE=1`) forces it.
+
 1. Arduino IDE, Boards Manager: install **esp32 by Espressif**. Use 3.x if you might use the C6.
 2. Install libraries via Sketch > Include Library > Add .ZIP Library:
    - https://github.com/Seeed-Studio/Seeed_Arduino_RoundDisplay

@@ -146,10 +146,16 @@ void touchPoll() {
 // delay() that keeps sampling the touch pin and feeding the task watchdog (boot waits run 1.5 s)
 void waitSampling(uint32_t ms) {
   uint32_t t0 = millis();
-  do { esp_task_wdt_reset(); touchPoll(); delay(5); } while (millis() - t0 < ms);
+  for (;;) {                           // sample touch, then wait at most 5 ms or what is left
+    esp_task_wdt_reset(); touchPoll();
+    uint32_t el = millis() - t0;
+    if (el >= ms) break;
+    delay(ms - el < 5 ? ms - el : 5);
+    if (millis() - t0 >= ms) break;
+  }
 }
 
-// Hold feedback only for a still finger, and a reset hold only while Settings is still showing.
+// Hold feedback only for a still finger, and a reset hold only while Records is still showing.
 bool holdFeedbackWanted() {
   if (!ts.down || ts.consumed) return false;
   if (millis() - ts.downMs <= HOLD_FEEDBACK_MS) return false;

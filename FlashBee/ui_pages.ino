@@ -66,10 +66,11 @@ void drawChart() {
     int idx = (S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX;
     const StrikeRec &r = S.hist[idx];
     uint32_t age = now - r.t;
-    if (age > CHART_MS || r.d == DIST_OOR || r.d == DIST_UNKNOWN) continue;   // no distance: bars only
-    float u = miles ? r.d * 0.621371f : (float)r.d;
-    if (r.d <= 1) u = 0;                         // overhead sits on the axis
-    uint16_t c = energyColor(r.e);
+    uint8_t rd = srD(r);
+    if (age > CHART_MS || rd == DIST_OOR || rd == DIST_UNKNOWN) continue;   // no distance: bars only
+    float u = miles ? rd * 0.621371f : (float)rd;
+    if (rd <= 1) u = 0;                          // overhead sits on the axis
+    uint16_t c = energyColor(srE(r));
     if (c == C_DIM) c = C_GREY;                  // weakest class would vanish on black
     spr.fillCircle(chartX(age), chartY(u, maxU) - 2, 2, c);
     newestIdx = idx;
@@ -77,7 +78,8 @@ void drawChart() {
   }
   if (newestIdx >= 0) {                          // ring around the newest dot
     const StrikeRec &r = S.hist[newestIdx];
-    float u = (r.d <= 1) ? 0 : (miles ? r.d * 0.621371f : (float)r.d);
+    uint8_t rd = srD(r);
+    float u = (rd <= 1) ? 0 : (miles ? rd * 0.621371f : (float)rd);
     spr.drawCircle(chartX(now - r.t), chartY(u, maxU) - 2, 4, C_WHITE);
   }
   if (shown == 0) {
@@ -244,7 +246,7 @@ void drawF2B() {
 }
 
 // ============================ Records ============================
-// Rows: label right-aligned at x=114 (size 1), value left-aligned at x=122 (size 2), y 54..166.
+// Rows: label right-aligned at x=114 (size 1), value left-aligned at x=122 (size 2), rows y 48..136 step 22.
 void drawRecordRow(int y, const char *label, const char *value) {
   spr.setTextSize(1);
   spr.setTextDatum(MR_DATUM);
@@ -452,7 +454,7 @@ void drawSettings() {
 }
 
 // ============================ Nerd stats ============================
-// Two columns: label right-aligned at x=114, value left-aligned at x=122, rows y 44..154 step 11,
+// Two columns: label right-aligned at x=114, value left-aligned at x=122, rows from y 41 in steps of 10,
 // then the RESET FILTERS button (44 px tall, y 166..210; its corners are 105-115 px from the centre).
 static const Btn BTN_FILTERS = { 50, 168, 140, 44 };
 

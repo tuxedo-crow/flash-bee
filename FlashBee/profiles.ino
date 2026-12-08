@@ -121,6 +121,12 @@ bool conProfile(int n, char** tok) {
     if (reg3Ok) snprintf(r3, sizeof(r3), "%02X", reg3Last);
     LOG.printf("[PROFILE] chip R0=%02X R1=%02X R2=%02X R3=%s (R3 from the last poll; MASK_DIST=bit5) sensor=%s\n",
                r0, r1, r2, r3, sensorOk ? (sensorLost ? "lost" : "ok") : "none");
+    // Hardware check of the burst read used for strikes: R4..R8 in one transfer against a single read of R8. Never R3.
+    uint8_t bb[5] = {0, 0, 0, 0, 0};
+    bool bOk = readBurstOk(0x04, bb, 5);
+    uint8_t s8 = readReg(0x08);
+    if (bOk) LOG.printf("[PROFILE] burst R4..R8=%02X %02X %02X %02X %02X single R8=%02X\n", bb[0], bb[1], bb[2], bb[3], bb[4], s8);
+    else     LOG.printf("[PROFILE] burst R4..R8=-- -- -- -- -- single R8=%02X\n", s8);
     return true;
   }
   if (n == 2) {

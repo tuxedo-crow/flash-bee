@@ -33,7 +33,7 @@ What the screens mean and what to do when it warns you. The same material, with 
 
 **Charging.** Plug in the USB-C cable. The device must be switched on to charge. While it is plugged in, the percentage reads high and reaches 100 % before the pack is really full, so leave it on the charger a while longer; the number is only accurate on battery.
 
-**Battery.** The percentage follows a Li-ion curve: 100 % at 4.20 V, 15 % at 3.70 V, 0 % at 3.30 V. The battery icon turns red-orange under 15 %. A charge lasts about 10 hours with WiFi on (one measured night on the 400 mAh pack: unplugged about 9.3 hours and still running). Runtime with WiFi off is not measured yet. The Nerd page shows the cell voltage next to the percentage.
+**Battery.** The percentage follows a Li-ion curve: 100 % at 4.20 V, 15 % at 3.70 V, 0 % at 3.30 V. The battery icon turns red-orange under 15 %. Below 3.45 V the device switches itself off to protect the cell and wakes every 10 minutes to check for a charger; charge it and it starts again by itself. A charge lasts about 10 hours with WiFi on (one measured night on the 400 mAh pack: unplugged about 9.3 hours and still running). Runtime with WiFi off is not measured yet. The Nerd page shows the cell voltage next to the percentage.
 
 **Safety.** Lightning can strike 10 miles from a storm. If strikes show 10 miles or closer, or you hear thunder, go indoors and wait 30 minutes after the last one.
 

@@ -45,11 +45,43 @@ static void conHelp() {
   LOG.println("[CON] mqtt [host|port|user|pass|prefix <value>|forget|dump] | mqttcmd <line> (test: run a line as if from MQTT)");
   LOG.println("[CON] splash | splash <text up to 31 chars> | splash off | splash show  (boot dedication line, saved; show = draw it for 5 s)");
   LOG.println("[CON] tune  (sweep the antenna cap on the IRQ wire, save it, ~4 s)");
-  LOG.println("[CON] sleep | sleep on|off | sleep usb on|off  (light sleep while the screen is off; usb on = test: sleep with a USB host; not saved)");
+  LOG.println("[CON] sleep | sleep on|off | sleep usb on|off | sleep cycle on|off  (cycle = test: 10 min each of plain light sleep and allon (the normal sleep), counts INT_L with the screen off on battery; light sleep while the screen is off; usb on = test: sleep with a USB host; not saved)");
   LOG.println("[CON] fault i2c on|off | fault nh | fault cfg | fault netstall <s>");
   LOG.println("[CON] heaplow | heaplow reset  (minimum-free-heap lows: when, which stage, what the net task did)");
+  LOG.println("[CON] battlog | battlog now | battlog reset  (battery run log in NVS, one entry per 10 min, 48 h; now = save the open interval; reset = erase)");
+  LOG.println("[CON] sensev | sensev reset  (AS3935 interrupt counters and the last 16 events, timed against light-sleep wakes; RAM only)");
+  LOG.println("[CON] battcut | battcut test  (low-battery cutoff state; test = run the cutoff now: deep sleep, wakes every 10 min, resumes above 3.75 V)");
   LOG.println("[CON] diag reset | factory flush hang shot rst");
   LOG.println("[CON] km codes: 0 (unknown) 1 5 6 8 10 12 14 17 20 24 27 31 34 37 40 63 (out of range); energy 0..2097151");
+}
+
+// `sensev`: the counters, then the ring oldest first (one line each).
+static void sensEvPrint() {
+  LOG.printf("[SENSEV] intL=%lu (after wake <2s=%lu <10s=%lu <60s=%lu) intD=%lu intNH=%lu intL screenOn=%lu screenOff=%lu events=%lu\n",
+             (unsigned long)sevL, (unsigned long)sevLw2, (unsigned long)sevLw10, (unsigned long)sevLw60, (unsigned long)sevD,
+             (unsigned long)sevNH, (unsigned long)sevLScrOn, (unsigned long)sevLScrOff, (unsigned long)sevTotal);
+  LOG.printf("[SENSEV] intL that woke the board, by ms into that sleep: <50=%lu <200=%lu <500=%lu >=500=%lu\n",
+             (unsigned long)sevSeg[0], (unsigned long)sevSeg[1], (unsigned long)sevSeg[2], (unsigned long)sevSeg[3]);
+  sleepCyclePrint("[SENSEV]");
+  uint32_t n = sevTotal < SENSEV_N ? sevTotal : SENSEV_N;
+  for (uint32_t i = 0; i < n; i++) {
+    const SensEv& r = sevRing[(sevTotal - n + i) % SENSEV_N];
+    char wk[14] = "never", run[14] = "never", ex[24] = "", sg[8] = "-";
+    if (r.segMs != SENSEV_SEG_NONE) snprintf(sg, sizeof(sg), "%u", r.segMs);
+    if (r.sinceWakeMs != SENSEV_NONE) snprintf(wk, sizeof(wk), "%lu", (unsigned long)r.sinceWakeMs);
+    if (r.sinceRunMs != SENSEV_NONE) snprintf(run, sizeof(run), "%lu", (unsigned long)r.sinceRunMs);
+    if (r.reason == 'L') snprintf(ex, sizeof(ex), " e=%lu d=%u", (unsigned long)r.energy, r.dist);
+    LOG.printf("[SENSEV] %lu up=%lus %c sinceWake=%sms sinceRun=%sms seg=%sms%s screen=%s slept60=%d%s cell=%lumV\n",
+               (unsigned long)(sevTotal - n + i), (unsigned long)r.upS, (char)r.reason, wk, run, sg, ex,
+               (r.flags & SENSEV_FL_SCREEN) ? "on" : "off", (r.flags & SENSEV_FL_SLEPT) ? 1 : 0,
+               (r.flags & SENSEV_FL_MUTED) ? " muted" : "", (unsigned long)r.battMv * 2);
+  }
+}
+
+static void sensEvReset() {
+  sevL = sevD = sevNH = sevLw2 = sevLw10 = sevLw60 = sevLScrOn = sevLScrOff = sevTotal = 0;
+  memset(sevSeg, 0, sizeof(sevSeg));
+  memset(sevRing, 0, sizeof(sevRing));
 }
 
 static void conRecords() {
@@ -69,9 +101,10 @@ static void conStatus() {
   LOG.printf("[STATUS] alert=%s mnl=%u scr=%u(%s) screen=%s sensorLost=%d i2cFails=%u noiseFault=%d faultI2c=%d\n",
                 alertName(alertStage), cfg.mnl, cfg.scr, scrName(), screenOn ? "on" : "off", sensorLost, i2cFails,
                 noiseFault, faultI2c);
-  int n = 0;
-  bool capped = false;
-  Trend tr = stormStats(realStats, now, n, capped);
+  const HistSummary &hs = histSummary(realStats, now);
+  int n = hs.rangeN;
+  bool capped = hs.capped;
+  Trend tr = hs.trend;
   LOG.printf("[STATUS] real strikes=%d lastDist=%u lastEnergy=%lu hist=%d in15m=%d%s trend=%s\n",
                 realStats.strikeCount, realStats.lastDist, (unsigned long)realStats.lastEnergy,
                 realStats.histCount, n, capped ? "+" : "", tr == TREND_NONE ? "none" : trendText(tr));
@@ -92,6 +125,7 @@ static void conStatus() {
                 (unsigned long)burstLeft);
   if (crumbSaved.magic == CRUMB_MAGIC) { char cb[96]; crumbText(crumbSaved, cb, sizeof(cb)); LOG.printf("[STATUS] crumb %s\n", cb); }
   else LOG.println("[STATUS] crumb none");
+  battLogStatus("[STATUS]");
   heapLowPrint("[STATUS]");
 }
 
@@ -215,15 +249,38 @@ static void conExecInner(char* line) {
   else if (IS("sleep")) {
     bool on2 = n == 2 && !strcasecmp(tok[1], "on"), off2 = n == 2 && !strcasecmp(tok[1], "off");
     bool usb = n == 3 && !strcasecmp(tok[1], "usb") && (!strcasecmp(tok[2], "on") || !strcasecmp(tok[2], "off"));
+    bool cyc = n == 3 && !strcasecmp(tok[1], "cycle") && (!strcasecmp(tok[2], "on") || !strcasecmp(tok[2], "off"));
     if (n == 1) sleepStatus("[SLEEP]");
+    else if (cyc) {
+      sleepCycleStart(!strcasecmp(tok[2], "on"));
+      LOG.println(sleepCycleOn ? "[SLEEP] cycle on: plain, allon, 10 min each (not saved)" : "[SLEEP] cycle off");
+    }
     else if (on2 || off2) { sleepEnabled = on2; LOG.printf("[SLEEP] %s (not saved)\n", on2 ? "on" : "off"); }
     else if (usb) {
       sleepUsb = !strcasecmp(tok[2], "on");
       LOG.println(sleepUsb ? "[SLEEP] usb override on: sleeps with a USB host too, serial is unreliable until `sleep usb off` (not saved)"
                            : "[SLEEP] usb override off");
     }
-    else { conErr("sleep | sleep on|off | sleep usb on|off"); return; }
+    else { conErr("sleep | sleep on|off | sleep usb on|off | sleep cycle on|off"); return; }
     conOk("sleep");
+  }
+  else if (IS("sensev")) {
+    if (n == 1) sensEvPrint();
+    else if (n == 2 && !strcasecmp(tok[1], "reset")) { sensEvReset(); LOG.println("[SENSEV] reset"); }
+    else { conErr("sensev | sensev reset"); return; }
+    conOk("sensev");
+  }
+  else if (IS("battcut")) {
+    if (n == 1) battCutStatus();
+    else if (n == 2 && !strcasecmp(tok[1], "test")) { conOk("battcut test"); battCutoff(); return; }   // does not return on the board
+    else { conErr("battcut | battcut test"); return; }
+    conOk("battcut");
+  }
+  else if (IS("battlog")) {
+    if (n == 1) { battLogDump(); conOk("battlog"); }
+    else if (n == 2 && !strcasecmp(tok[1], "now")) { battLogNow(millis()); conOk("battlog now"); }
+    else if (n == 2 && !strcasecmp(tok[1], "reset")) { battLogReset(millis()); conOk("battlog reset"); }
+    else { conErr("battlog | battlog now | battlog reset"); return; }
   }
   else if (IS("noise")) {
     if (!sensorOk) { conErr("no sensor"); return; }
@@ -467,13 +524,20 @@ void healthTick(uint32_t nowMs, uint32_t loopUs) {
   healthSumUs += loopUs;
   if (loopUs > healthMaxUs) healthMaxUs = loopUs;
   if (nowMs - healthLastMs < HEALTH_MS) return;
+  uint32_t winStartMs = healthLastMs;
+  uint32_t frames = healthFull + healthBox;
   healthLastMs = nowMs;
-  LOG.printf("[HEALTH] up=%lu heap=%lu minheap=%lu maxblk=%lu loops=%lu maxloop=%lu avgloop=%.1f wifi=%s mqtt=%s stack=%u nstack=%u\n",
+  LOG.printf("[HEALTH] up=%lu heap=%lu minheap=%lu maxblk=%lu loops=%lu maxloop=%lu avgloop=%.1f wifi=%s mqtt=%s stack=%u nstack=%u fps=%.1f full=%lu box=%lu draw=%.1fms push=%.1fms maxframe=%.1fms\n",
                 (unsigned long)(uptimeMs() / 1000ULL), (unsigned long)ESP.getFreeHeap(),
                 (unsigned long)ESP.getMinFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(),
                 (unsigned long)healthLoops, (unsigned long)(healthMaxUs / 1000UL),
                 healthLoops ? (double)healthSumUs / healthLoops / 1000.0 : 0.0,
                 !netWanted() ? "off" : WIFI_NAME[wifiState], mqttState == MQTT_ST_UP ? "up" : "down", (unsigned)uxTaskGetStackHighWaterMark(NULL),
-                netTaskH ? (unsigned)uxTaskGetStackHighWaterMark(netTaskH) : 0u);
+                netTaskH ? (unsigned)uxTaskGetStackHighWaterMark(netTaskH) : 0u,
+                (double)frames * 1000.0 / (double)(nowMs - winStartMs ? nowMs - winStartMs : 1),
+                (unsigned long)healthFull, (unsigned long)healthBox,
+                frames ? (double)healthDrawUs / frames / 1000.0 : 0.0,
+                frames ? (double)healthPushUs / frames / 1000.0 : 0.0, healthMaxFrameUs / 1000.0);
   healthLoops = 0; healthMaxUs = 0; healthSumUs = 0;
+  healthFull = 0; healthBox = 0; healthDrawUs = 0; healthPushUs = 0; healthMaxFrameUs = 0;
 }

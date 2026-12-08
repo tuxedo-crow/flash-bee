@@ -1,11 +1,10 @@
 // -- UI: shared drawing helpers, the page dispatcher and the Main page -------------------
-// Everything is drawn into the one 240x240 sprite and pushed once per loop.
+// Everything is drawn into the one sprite (240 x sprH: 240 rows, or fewer when RAM is short, usually 238 with WiFi linked) and pushed once per redraw.
 // Round screen: a row at height y is visible for |x - 120| < sqrt(120^2 - (y - 120)^2).
 
 // -- Intensity color -----------------------------------------------------
 uint16_t energyColor(uint32_t e) {
   if (e > 500000) return C_WHITE;
-  else if (e > 300000) return C_GOLD;
   else if (e > 150000) return C_GOLD;
   else if (e > 75000) return C_ORANGE;
   else if (e > 20000) return C_REDORG;
@@ -122,7 +121,24 @@ void drawGaugeArc(TFT_eSprite &s, uint16_t fillColor, float pct) {
 // -- Tick marks on gauge -------------------------------------------------
 // Ticks use screen math: cos/sin, 0 deg = 3 o'clock, clockwise (90 = 6, 180 = 9, 270 = 12).
 // Same sweep as the arc: 135 (7:30) -> 405 (= 45, 4:30), over the top.
+// The tick ends are fixed: the 11 endpoints (count 10) are computed once. Any other count is computed directly.
 void drawGaugeTicks(TFT_eSprite &s, int count) {
+  static int16_t tk[11][4];
+  static bool tkInit = false;
+  if (count == 10) {
+    if (!tkInit) {
+      for (int i = 0; i <= 10; i++) {
+        float rad = (135 + 27.0f * i) * DEG_TO_RAD;
+        tk[i][0] = CX + (int)(104 * cos(rad));
+        tk[i][1] = CY + (int)(104 * sin(rad));
+        tk[i][2] = CX + (int)(118 * cos(rad));
+        tk[i][3] = CY + (int)(118 * sin(rad));
+      }
+      tkInit = true;
+    }
+    for (int i = 0; i <= 10; i++) s.drawLine(tk[i][0], tk[i][1], tk[i][2], tk[i][3], 0x528A);
+    return;
+  }
   for (int i = 0; i <= count; i++) {
     float deg = 135 + (270.0f / count) * i;
     float rad = deg * DEG_TO_RAD;
@@ -202,8 +218,8 @@ void drawAlertLabel(const Stats &S, uint32_t now) {
   char lb[28];
   uint16_t lc = C_GREY;
   snprintf(lb, sizeof(lb), "ENERGY HISTORY");
-  int anyN, nearN;
-  alertCounts(S, now, anyN, nearN);
+  const HistSummary &hs = histSummary(S, now);
+  int nearN = hs.nearN;
   if (S.clearRunning) {
     uint32_t el = now - S.clearFromMs;
     uint32_t left = el >= CLEAR_MS ? 0 : (CLEAR_MS - el + 999) / 1000;   // round up: starts at 30:00
@@ -302,9 +318,10 @@ void drawMain() {
   // Strike age + strikes in the last 15 min (y=40..48; chord at r=104 is +-66 px there).
   // Single-argument setTextColor = transparent background, so the r=90 guide ring is not cut.
   uint32_t now = millis();
-  int winN = 0;
-  bool winCapped = false;
-  Trend trend = stormStats(S, now, winN, winCapped);
+  const HistSummary &hs = histSummary(S, now);
+  int winN = hs.rangeN;
+  bool winCapped = hs.capped;
+  Trend trend = hs.trend;
   bool stale = (S.strikeCount > 0) && (now - S.lastStrikeMs > STALE_MS);
   uint16_t distCol = stale ? C_DIM : C_GOLD;     // an old reading must not look current
   if (S.strikeCount > 0) {
@@ -462,25 +479,81 @@ void drawUIFrame() {                 // render the current page into the sprite 
   if (holdFeedbackWanted()) drawHoldOverlay(spr);
 }
 
-// Frame pacing. Main animates every frame (rings, flash, blink, border), so it redraws every pass. Every other
-// page is static apart from clocks, countdowns and the 1 Hz SHELTER blink: it redraws when `uiDirty` is set
-// (touch event, strike, alert change, screen wake), while a finger is down (hold overlay), and otherwise at
-// least every UI_STATIC_MS as the safety net, so no value can stay stale longer than that.
+// Frame pacing. Main animates (rings, blink, border): a frame is due every MAIN_FRAME_MS (about 30 fps, the rings move
+// about 1 px per frame). The whole sprite is rendered each frame, but only the ring box (RING_BOX_*, about 13 ms) is
+// pushed, except for a full push (about 23 ms) every MAIN_FULL_MS and at once on a touch, page change, uiDirty, SHELTER
+// blink phase change, hold overlay or splash. Outside the box (top label, tune line, alert label, SHELTER border, gauge
+// arc) the panel can be MAIN_FULL_MS old; the box content is always current. Every other page is static apart
+// from clocks, countdowns and the 1 Hz SHELTER blink: it redraws at least every UI_STATIC_MS as the safety net, and
+// always pushes whole. Both redraw at once when `uiDirty` is set (touch event, strike, alert change, screen wake), while
+// a finger is down (hold overlay), and when the page just changed.
 #define UI_STATIC_MS 250UL
+
+// Pages that move every frame: Main (rings), and Flash-to-bang while it times (the tenths must not skip). Both run
+// on the MAIN_FRAME_MS grid; only Main uses the ring-box push, the timer page pushes whole frames (about 28 ms).
+bool uiAnimating() {
+  return curPage == PAGE_MAIN || (curPage == PAGE_F2B && f2b.state == F2B_TIMING);
+}
+
+// The ring box in one panel window: the sprite's windowed pushSprite() sets a new window for every row (183 small
+// transfers, about 18 ms); one window and one pushPixels() per row streams the same 67 KB in about 13 ms.
+// The sprite buffer is already in panel byte order (pushSprite pushes it with swap off), so swap stays off here too.
+static void pushRingBox(int32_t h) {
+  const uint16_t* img = (const uint16_t*)spr.getPointer();
+  if (!img || h <= 0) return;
+  bool swap = tft.getSwapBytes();
+  tft.setSwapBytes(false);
+  tft.startWrite();
+  tft.setAddrWindow(RING_BOX_X, RING_BOX_Y, RING_BOX_W, h);
+  for (int32_t y = 0; y < h; y++) tft.pushPixels(img + (RING_BOX_Y + y) * 240 + RING_BOX_X, RING_BOX_W);
+  tft.endWrite();
+  tft.setSwapBytes(swap);
+}
+
 void drawUI() {
   if (!screenOn) return;                // nothing to draw: the panel is asleep
   static uint32_t lastDrawMs = 0;
+  static uint32_t lastFullMs = 0;
   static int8_t lastPage = -1;
   static bool lastLive = false;
+  static bool lastFullPhase = false;
   uint32_t now = millis();
   bool live = ts.down || evCount;       // finger on the glass: hold overlay progress, press feedback
-  if (curPage != PAGE_MAIN && !uiDirty && !live && !lastLive && lastPage == (int8_t)curPage
-      && now - lastDrawMs < UI_STATIC_MS) return;
+  bool main = (curPage == PAGE_MAIN);
+  bool anim = uiAnimating();            // Main, or the flash-to-bang timer while it runs
+  static uint32_t mainDueMs = 0;        // animated frames sit on a fixed MAIN_FRAME_MS grid, so every step is equally long
+  bool due = anim ? (int32_t)(now - mainDueMs) >= 0 : now - lastDrawMs >= UI_STATIC_MS;
+  if (!uiDirty && !live && !lastLive && lastPage == (int8_t)curPage && !due) return;
+  if (anim) {
+    mainDueMs += MAIN_FRAME_MS;
+    if ((int32_t)(now - mainDueMs) >= 0 || (int32_t)(mainDueMs - now) > (int32_t)MAIN_FRAME_MS) mainDueMs = now + MAIN_FRAME_MS;   // fell behind, or an early (dirty) frame: restart the grid
+  }
+  bool phase = (now / ALERT_BLINK_MS) & 1;
+  bool full = !main || uiDirty || live || lastLive || lastPage != (int8_t)curPage ||
+              (alertStage == ALERT_SHELTER && phase != lastFullPhase) ||
+              holdFeedbackWanted() || splashUntil != 0 || now - lastFullMs >= MAIN_FULL_MS;
   uiDirty = false;
   lastDrawMs = now;
   lastPage = (int8_t)curPage;
   lastLive = live;
+  uiNextFrameMs = anim ? mainDueMs : now + MAIN_FRAME_MS;
+  uint32_t t0 = micros();
   drawUIFrame();
+  uint32_t t1 = micros();
   CRUMB(CS_PUSH);
-  spr.pushSprite(0, 0);
+  if (full) {
+    spr.pushSprite(0, 0);
+    lastFullMs = now;
+    lastFullPhase = phase;
+    healthFull++;
+  } else {
+    int32_t bh = RING_BOX_H;
+    if (RING_BOX_Y + bh > (int32_t)sprH) bh = (int32_t)sprH - RING_BOX_Y;
+    pushRingBox(bh);
+    healthBox++;
+  }
+  uint32_t t2 = micros();
+  healthDrawUs += t1 - t0;
+  healthPushUs += t2 - t1;
+  if (t2 - t0 > healthMaxFrameUs) healthMaxFrameUs = t2 - t0;
 }

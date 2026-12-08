@@ -2,8 +2,8 @@
 // Source: "Flash Bee : Handheld Lightning Sensing and Ranging Device" by gokux (Instructables, CC BY-NC-SA)
 // Transcribed from the instructable, then fixed:
 //   - Wire.begin(D4, D5) instead of Wire.begin(6, 7): runs on XIAO ESP32-C3, -C6 and -S3
-//   - AFE gain from datasheet values (original 0x12 was not a valid setting); Indoor/Outdoor
-//     switchable on the Settings page, first boot = Indoor
+//   - AFE gain from datasheet values (original 0x12 was not a valid setting); the gain is now set by the
+//     operating profile (always OUTDOOR, no gain button)
 //   - Real PRESET_DEFAULT + CALIB_RCO with status check (original never sent the 0x96 commands)
 //   - Antenna (LCO) tuning on the IRQ wire (D2, USE_IRQ_TUNING): swept once, saved in NVS, `tune` console command re-runs it
 //   - REG0x02 written with a mask (original clobbered reserved/CL_STAT/MIN_NUM_LIGH bits)
@@ -14,10 +14,10 @@
 //     Every boot starts in real mode. Works without an AS3935 too (Main page shows NOT FOUND).
 //   - Noise-floor raises rate-limited (NF_RAISE_INTERVAL): INT_NH stays asserted while noisy,
 //     so polling used to ramp NF to 7 in half a second
-//   - Sensitivity recovery stops at the datasheet defaults (WD_MIN / SR_MIN = 2)
+//   - Sensitivity recovery stops at the active profile's WD/SR (2/2 for STATION and PORTABLE)
 //   - Watchdog/spike write keeps reserved bit 7 of REG0x01 (masked write)
 //   - Screen shows time since the last strike; distance dims after 15 min (AS3935 purges its stats)
-//   - Storm trend from the last 15 min of in-range strikes: count, APPROACHING / STEADY / MOVING AWAY
+//   - Storm trend from the last 10 min of in-range strikes, count of the last 15 min: APPROACHING / STEADY / MOVING AWAY
 //   - Demo distance is a random walk in and out so the trend text shows
 //   - Real and demo strike state live in separate structs (realStats / demoStats): fake strikes
 //     never touch the real counts, ticker, trend, chart, all-clear or records
@@ -26,7 +26,7 @@
 //   - Touch: CHSC6X INT on D7 (LOW while touched) plus I2C coordinates (0x2E) read only while INT is LOW.
 //     One input state machine: tap, swipe left/right, 3 s long press (demo), 3 s hold on the Records RESET button
 //   - Six pages, swipe to move, dots at the bottom: Main, Storm chart (60 min), Flash-to-bang,
-//     Records (NVS, reset by 3 s hold), Settings (gain, units, brightness, screen-off), Nerd stats.
+//     Records (NVS, reset by 3 s hold), Settings (profile, units, brightness, screen-off), Nerd stats.
 //     A real strike jumps to Main; any other page returns to Main after 2 min without touch
 //     (neither while flash-to-bang is timing).
 //   - 30-minute all-clear (NWS 30-30 rule) after strikes at <= 10 mi / 16 km, shown on Main
@@ -44,6 +44,8 @@
 #include <TFT_eSPI.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <Network.h>
+#include <esp_wifi.h>
 #include <WiFiClient.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
@@ -70,6 +72,7 @@ uint16_t sprH = 240;                   // sprite rows actually allocated (see se
 // -- Strike state ----------------------------------------------------------
 Stats realStats;
 Stats demoStats;
+HistCache histCacheReal, histCacheDemo;   // histSummary() cache, one slot per Stats
 Stats *st = &realStats;                // the one the UI and recordStrike use
 bool demoActive = false;
 uint32_t demoStartMs = 0;
@@ -140,6 +143,9 @@ uint32_t battLastRead = 0;
 uint32_t battLastLog = 0;
 bool battEverRead = false;
 uint32_t battRawMv = 0;
+uint32_t battLastCell = 0;       // last calibrated pin mV that came from a cell (battCellSeen: the unsmoothed average the cutoff compares), 0 = none
+uint8_t battCutRuns = 0;         // consecutive cell readings below BATT_CUT_MV
+RTC_DATA_ATTR uint32_t cutoffMagic = 0;   // BATT_CUT_MAGIC while a low-battery deep sleep is on (survives deep sleep; checked with the reset reason)
 
 // -- Serial test console ------------------------------------------------------
 char conBuf[CON_LINE_MAX + 1];
@@ -157,6 +163,12 @@ uint32_t healthLastMs = 0;
 uint32_t healthLoops = 0;
 uint32_t healthMaxUs = 0;
 uint64_t healthSumUs = 0;
+uint32_t healthFull = 0;               // frames pushed whole / as ring box only, in the window
+uint32_t healthBox = 0;
+uint64_t healthDrawUs = 0;             // drawUIFrame() time, summed over the window
+uint64_t healthPushUs = 0;             // pushSprite time, summed over the window
+uint32_t healthMaxFrameUs = 0;         // longest draw + push
+uint32_t uiNextFrameMs = 0;            // millis() when the next Main frame is due (set by drawUI, read by restOrSleep)
 
 // -- Light sleep (power.ino; counters are RAM only, since boot) ---------------------
 bool sleepEnabled = true;              // console `sleep on|off` (not saved)
@@ -167,6 +179,37 @@ uint32_t slpCount = 0, slpWTimer = 0, slpWIrq = 0, slpWTouch = 0, slpWOther = 0;
 uint64_t slpUs = 0;                    // time asleep
 uint32_t slpWinMs = 0, slpWinN = 0, slpWinIrq = 0, slpWinTouch = 0;   // the current [SLEEP] log window
 uint64_t slpWinUs = 0;
+uint32_t lastWakeMs = 0;               // millis() at the end of the last light sleep, 0 = never slept
+uint16_t lastSegMs = SENSEV_SEG_NONE;   // length of the last light sleep (ms, capped), and whether the AS3935 IRQ ended it
+bool lastSegIrq = false;
+uint32_t sevSeg[4] = { 0, 0 };    // INT_L that ended a sleep, by ms into that sleep: <50, <200, <500, >=500
+uint32_t sleepRunMs = 0;               // millis() when the current run of sleeps began (sleeps less than 3 s apart form one run)
+
+// -- Sensor events (diagnostic, RAM only; console `sensev`) ---------------------------
+uint32_t sevL = 0, sevD = 0, sevNH = 0;          // INT_L / INT_D / INT_NH events read since boot (muted ones too)
+uint32_t sevLw2 = 0, sevLw10 = 0, sevLw60 = 0;   // INT_L within 2 s / 10 s / 60 s after the last light-sleep wake
+uint32_t sevLScrOn = 0, sevLScrOff = 0;          // INT_L with the screen on / off
+bool sleepCycleOn = false, sleepCycleRan = false;   // `sleep cycle on` test: alternate two sleep modes (RAM only)
+uint8_t sleepCycleMode = 0;                          // 0 = plain (domains AUTO, control), 1 = allon (the normal sleep); valid while cycling
+uint32_t sleepCycleSwitchMs = 0, sleepCycleTickMs = 0;   // when the current mode began / the last tick
+uint32_t scOffMs[SC_MODES] = { 0, 0 };         // per mode: ms with the screen off
+uint32_t scL[SC_MODES] = { 0, 0 }, scNH[SC_MODES] = { 0, 0 }, scD[SC_MODES] = { 0, 0 };   // per mode: INT_L / INT_NH / INT_D with the screen off
+int32_t scDvMv[SC_MODES] = { 0, 0 };           // per mode: sum of (end - start) pin mV over the counted periods
+uint32_t scDvN[SC_MODES] = { 0, 0 }, scDvMs[SC_MODES] = { 0, 0 };   // per mode: counted periods / their length in ms
+uint32_t scStartMv = 0;                              // pin mV at the start of the current period, 0 = no valid reading
+bool scPeriodUsb = false;                            // a USB host was seen during the current period: it does not count for dV
+SensEv sevRing[SENSEV_N];
+uint32_t sevTotal = 0;                 // events pushed into the ring; slot = sevTotal % SENSEV_N
+
+// -- Battery run log (battery.ino; the ring itself lives in NVS) ---------------------
+BattLogMeta blMeta = { 0, 0, BLOG_MAGIC };   // read from NVS key "blm" at boot
+uint8_t bootReason = 0;                // esp_reset_reason of this boot (set by bootDiag)
+bool blInit = false, blFirstDone = false;   // interval started / first entry of this boot written
+uint32_t blStartMs = 0, blLastMs = 0;  // open interval: start, and the last tick that counted screen time
+uint32_t blScrMs = 0;                  // screen-on ms in the open interval
+uint64_t blSlp0 = 0;                   // slpUs at the interval start
+uint16_t blStrikes = 0, blWakes = 0, blTouch = 0;   // counts in the open interval
+uint8_t blFlags = 0;                   // BLOG_FL_* seen in the open interval
 
 // -- Uptime (64-bit, survives the 49.7-day millis wrap) ----------------------
 uint32_t upLast = 0, upHi = 0;
@@ -332,6 +375,19 @@ static bool rawRead(uint8_t reg, uint8_t &v) {
   return true;
 }
 
+// n bytes from consecutive registers in one transfer (the AS3935 auto-increments). Wire bus only.
+static bool rawReadBurst(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(AS3935_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)AS3935_ADDR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) {
+    if (!Wire.available()) return false;
+    buf[i] = Wire.read();
+  }
+  return true;
+}
+
 static bool rawWrite(uint8_t reg, uint8_t val) {
   if (sensorBus == BUS_SD) {
     bool ok = false;
@@ -350,6 +406,18 @@ static bool rawWrite(uint8_t reg, uint8_t val) {
 bool readRegOk(uint8_t reg, uint8_t &v) {
   if (!sensorOk) return false;
   bool ok = !faultI2c && rawRead(reg, v);
+  i2cNote(ok);
+  return ok;
+}
+
+// n consecutive registers: one burst on the Wire bus (one i2cNote per transfer), single reads on the SD-slot bus.
+bool readBurstOk(uint8_t reg, uint8_t* buf, uint8_t n) {
+  if (!sensorOk) return false;
+  if (sensorBus == BUS_SD) {
+    for (uint8_t i = 0; i < n; i++) if (!readRegOk(reg + i, buf[i])) return false;
+    return true;
+  }
+  bool ok = !faultI2c && rawReadBurst(reg, buf, n);
   i2cNote(ok);
   return ok;
 }
@@ -384,10 +452,12 @@ bool writeReg3(uint8_t lcoFdiv, uint8_t maskDist) {
   return true;
 }
 
-bool readEnergyOk(uint32_t &e) {
-  uint8_t lo, mid, hi;
-  if (!readRegOk(0x06, hi) || !readRegOk(0x05, mid) || !readRegOk(0x04, lo)) return false;
-  e = ((uint32_t)(hi & 0x1F) << 16) | ((uint32_t)mid << 8) | lo;
+// Energy (REG0x04..06) and distance (REG0x07) in one burst: d is the 6-bit code.
+bool readStrikeOk(uint32_t &e, uint8_t &d) {
+  uint8_t b[4];
+  if (!readBurstOk(0x04, b, 4)) return false;
+  e = ((uint32_t)(b[2] & 0x1F) << 16) | ((uint32_t)b[1] << 8) | b[0];
+  d = b[3] & 0x3F;
   return true;
 }
 
@@ -447,7 +517,7 @@ void resensitize() {
 }
 
 void raiseNoiseFloor() {
-  if (noiseFloor < 7) {
+  if (noiseFloor < NF_MAX) {
     noiseFloor++;
     maskWrite(0x01, 0x70, noiseFloor << 4);
     LOG.print("[NF] Raised to ");
@@ -547,52 +617,75 @@ bool tuneAntenna(uint8_t &bestCap, uint32_t &bestHz) {
 #endif
 
 // -- Storm statistics ------------------------------------------------------
-// In-range strikes (known distance, not out of range) in the last STALE_MS (n) and the distance trend.
-// capped: the history is full and its oldest entry is still inside the window, so n may be short.
-// Trend: least-squares line through the in-range distances of the last 10 min (TREND_WINDOW_MS);
-// needs >= 3 strikes spanning >= 2 min. The fitted change across that span decides the result.
-Trend stormStats(const Stats &S, uint32_t now, int &n, bool &capped) {
-  n = 0;
+// One scan of a Stats history gives every count the UI, alert, MQTT and console need (HistSummary):
+//   anyN / nearN: strikes in the last ALERT_WINDOW_MS, with and without the out-of-range ones (unknown distance counts in both).
+//   rangeN: in-range strikes (known distance, not out of range) in the last STALE_MS.
+//   capped: the history is full and its oldest entry is still inside the window, so the counts may be short.
+//   trend: least-squares line through the in-range distances of the last 10 min (TREND_WINDOW_MS);
+//          needs >= 3 strikes spanning >= 2 min. The fitted change across that span decides the result.
+static HistSummary histCompute(const Stats &S, uint32_t now) {
+  HistSummary h = {0, 0, 0, false, TREND_NONE};
   bool oldestInWindow = false;
-  for (int i = 0; i < S.histCount; i++) {
-    int idx = (S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX;
-    if (now - S.hist[idx].t > STALE_MS) continue;
-    if (i == 0) oldestInWindow = true;
-    if (S.hist[idx].d == DIST_OOR || S.hist[idx].d == DIST_UNKNOWN) continue;
-    n++;
-  }
-  capped = (S.histCount == HIST_MAX) && oldestInWindow;
-  // Pass 1: count, mean x (s before now) and mean distance of in-range strikes in the trend window.
   int m = 0;
   uint32_t tOld = 0, tNew = 0;
   float sx = 0, sy = 0;
   for (int i = 0; i < S.histCount; i++) {
-    int idx = (S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX;
-    uint32_t age = now - S.hist[idx].t;
-    if (age > TREND_WINDOW_MS || S.hist[idx].d == DIST_OOR || S.hist[idx].d == DIST_UNKNOWN) continue;
-    if (m == 0) tOld = S.hist[idx].t;
-    tNew = S.hist[idx].t;
+    const StrikeRec &r = S.hist[(S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX];
+    uint32_t age = now - r.t;
+    uint8_t d = srD(r);
+    if (age <= ALERT_WINDOW_MS) {
+      h.anyN++;
+      if (d != DIST_OOR) h.nearN++;
+    }
+    if (age > STALE_MS) continue;
+    if (i == 0) oldestInWindow = true;
+    if (d == DIST_OOR || d == DIST_UNKNOWN) continue;
+    h.rangeN++;
+    if (age > TREND_WINDOW_MS) continue;
+    if (m == 0) tOld = r.t;
+    tNew = r.t;
     sx += -(float)age / 1000.0f;
-    sy += (float)S.hist[idx].d;
+    sy += (float)d;
     m++;
   }
-  if (m < TREND_MIN_STRIKES || tNew - tOld < TREND_MIN_SPAN_MS) return TREND_NONE;
+  h.capped = (S.histCount == HIST_MAX) && oldestInWindow;
+  if (m < TREND_MIN_STRIKES || tNew - tOld < TREND_MIN_SPAN_MS) return h;
   float mx = sx / m, my = sy / m;
-  // Pass 2: slope = Sxy / Sxx.
+  // Slope = Sxy / Sxx.
   float sxx = 0, sxy = 0;
   for (int i = 0; i < S.histCount; i++) {
-    int idx = (S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX;
-    uint32_t age = now - S.hist[idx].t;
-    if (age > TREND_WINDOW_MS || S.hist[idx].d == DIST_OOR || S.hist[idx].d == DIST_UNKNOWN) continue;
+    const StrikeRec &r = S.hist[(S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX];
+    uint32_t age = now - r.t;
+    uint8_t d = srD(r);
+    if (age > TREND_WINDOW_MS || d == DIST_OOR || d == DIST_UNKNOWN) continue;
     float dx = -(float)age / 1000.0f - mx;
     sxx += dx * dx;
-    sxy += dx * ((float)S.hist[idx].d - my);
+    sxy += dx * ((float)d - my);
   }
-  if (sxx <= 0) return TREND_NONE;
+  if (sxx <= 0) return h;
   float change = (sxy / sxx) * ((float)(tNew - tOld) / 1000.0f);  // km across the span
-  if (change <= -TREND_DELTA_KM) return TREND_APPROACH;
-  if (change >= TREND_DELTA_KM) return TREND_AWAY;
-  return TREND_STEADY;
+  if (change <= -TREND_DELTA_KM) h.trend = TREND_APPROACH;
+  else if (change >= TREND_DELTA_KM) h.trend = TREND_AWAY;
+  else h.trend = TREND_STEADY;
+  return h;
+}
+
+// Cached per Stats object (real, demo): recomputed when the history changed, after HIST_CACHE_MS, or when the clock
+// reads earlier than the cached time. A pass that asks several times (alert, Main, MQTT, console) scans once.
+const HistSummary& histSummary(const Stats &S, uint32_t now) {
+  HistCache &c = (&S == &demoStats) ? histCacheDemo : histCacheReal;
+  if (!c.valid || c.head != S.histHead || c.count != S.histCount || c.strikes != S.strikeCount ||
+      (int32_t)(now - c.at) < 0 || now - c.at >= HIST_CACHE_MS) {
+    c.h = histCompute(S, now);
+    c.at = now;
+    c.head = S.histHead; c.count = S.histCount; c.strikes = S.strikeCount;
+    c.valid = true;
+  }
+  return c.h;
+}
+
+void histInvalidate(const Stats &S) {
+  (&S == &demoStats ? histCacheDemo : histCacheReal).valid = false;
 }
 
 const char* trendText(Trend t) {
@@ -669,15 +762,15 @@ void recordStrike(uint32_t e, uint8_t d) {
   if (e > st->maxEnergy) st->maxEnergy = e;
   pushTick(e);
   st->hist[st->histHead].t = now;        // out-of-range strikes are kept too (chart bins);
-  st->hist[st->histHead].e = e;          // trend and dots skip them
-  st->hist[st->histHead].d = d;
+  st->hist[st->histHead].ed = srPack(e, d);   // trend and dots skip them
   st->histHead = (st->histHead + 1) % HIST_MAX;
   if (st->histCount < HIST_MAX) st->histCount++;
   binsAdvance(*st, now);
   if (st->binCnt[st->binHead] < 0xFFFF) st->binCnt[st->binHead]++;
-  int n;
-  bool capped;
-  Trend tr = stormStats(*st, now, n, capped);
+  const HistSummary &hs = histSummary(*st, now);
+  int n = hs.rangeN;
+  bool capped = hs.capped;
+  Trend tr = hs.trend;
   if (demoActive) LOG.print("[DEMO] ");
   LOG.print("#"); LOG.print(st->strikeCount);
   if (d == DIST_UNKNOWN) {
@@ -702,6 +795,7 @@ void recordStrike(uint32_t e, uint8_t d) {
 // A real strike (sensor or test console): ends demo, records it, updates records, jumps to Main.
 void onRealStrike(uint32_t e, uint8_t d) {
   uiDirty = true;
+  if (blStrikes < 255) blStrikes++;
   if (demoActive) exitDemo("real strike");   // real data wins: record it into realStats
   recordStrike(e, d);
   recordsOnStrike(e, d, millis());
@@ -712,6 +806,7 @@ void onRealStrike(uint32_t e, uint8_t d) {
 // Demo on: fresh empty demoStats, UI switches to it. Real stats are left alone.
 void enterDemo() {
   memset(&demoStats, 0, sizeof(demoStats));
+  histInvalidate(demoStats);
   demoStats.demoKm = random(30, 41);
   demoStats.demoDir = -1;
   demoStats.demoNextStrike = millis() + 3000;
@@ -734,7 +829,6 @@ void exitDemo(const char* reason) {
 void demoTick() {
   if ((int32_t)(millis() - demoStats.demoNextStrike) < 0) return;
   demoStats.demoNextStrike = millis() + random(4000, 10001);
-  static const uint8_t dists[] = {1, 5, 6, 8, 10, 12, 14, 17, 20, 24, 27, 31, 34, 37, 40};
   uint8_t d;
   if (random(10) == 0) {
     d = DIST_OOR;
@@ -744,9 +838,9 @@ void demoTick() {
     demoStats.demoKm += demoStats.demoDir * (int)random(1, 5);
     if (demoStats.demoKm <= 1)  { demoStats.demoKm = 1;  demoStats.demoDir = 1; }
     if (demoStats.demoKm >= 40) { demoStats.demoKm = 40; demoStats.demoDir = -1; }
-    d = dists[0];
-    for (size_t i = 1; i < sizeof(dists); i++)      // snap to nearest valid code
-      if (abs((int)dists[i] - demoStats.demoKm) < abs((int)d - demoStats.demoKm)) d = dists[i];
+    d = DIST_CODES[0];
+    for (size_t i = 1; i < sizeof(DIST_CODES); i++)      // snap to nearest valid code
+      if (abs((int)DIST_CODES[i] - demoStats.demoKm) < abs((int)d - demoStats.demoKm)) d = DIST_CODES[i];
   }
   float r = random(1000) / 1000.0f;                 // squared: mostly small, some big
   uint32_t e = 5000 + (uint32_t)(r * r * 2090000.0f);   // 20-bit range
@@ -879,6 +973,7 @@ bool initSensor(bool tune) {
 
 // -- Setup ---------------------------------------------------------------
 void setup() {
+  battResumeCheck();             // first: a low-battery cutoff wake goes back to deep sleep here, before the screen, NVS or Serial
   Serial.begin(115200);
   // Never block the UI on USB logging. With USB plugged into a computer that is not reading the port,
   // the HWCDC TX buffer fills and each print blocks for tx_timeout_ms (100 ms) x 20 retries = ~2 s.
@@ -913,6 +1008,7 @@ void setup() {
   tft.setRotation(cfg.rot);      // saved screen rotation (touch is mapped to match in readTouchXY)
   tft.fillScreen(C_BG);
   bootDiag();
+  battLogLoad();
   heap_caps_register_failed_alloc_callback(heapFailCb);
   CRUMB(CS_BOOT);
   // Backlight PWM after tft.init(), which set the pin as a plain HIGH output.
@@ -1022,6 +1118,40 @@ static void sensorDecay() {
   }
 }
 
+// One AS3935 interrupt into the counters and the ring (every one, muted or not).
+static void sensEvNote(uint8_t reason, uint32_t e, uint8_t d) {
+  uint32_t now = millis();
+  uint32_t sinceWake = lastWakeMs ? now - lastWakeMs : SENSEV_NONE;
+  bool slept = lastWakeMs && sinceWake < 60000UL;
+  uint16_t seg = (lastSegIrq && lastWakeMs && sinceWake < 50UL) ? lastSegMs : SENSEV_SEG_NONE;   // this interrupt woke the board
+  if (reason == 'L') {
+    sevL++;
+    if (screenOn) sevLScrOn++; else sevLScrOff++;
+    if (lastWakeMs) {
+      if (sinceWake < 2000UL) sevLw2++;
+      if (sinceWake < 10000UL) sevLw10++;
+      if (sinceWake < 60000UL) sevLw60++;
+    }
+    if (seg != SENSEV_SEG_NONE) sevSeg[seg < 50 ? 0 : seg < 200 ? 1 : seg < 500 ? 2 : 3]++;
+  } else if (reason == 'D') sevD++;
+  else sevNH++;
+  if (sleepCycleOn && !screenOn && !(usbSeenMs && now - usbSeenMs < SLEEP_USB_IDLE_MS)) {   // battery time only, as in sleepCycleTick
+    if (reason == 'L') scL[sleepCycleMode]++; else if (reason == 'D') scD[sleepCycleMode]++; else scNH[sleepCycleMode]++;
+  }
+  SensEv& r = sevRing[sevTotal % SENSEV_N];
+  sevTotal++;
+  r.upS = (uint32_t)(uptimeMs() / 1000ULL);
+  r.sinceWakeMs = sinceWake;
+  r.sinceRunMs = lastWakeMs ? now - sleepRunMs : SENSEV_NONE;
+  r.energy = reason == 'L' ? e : 0;
+  r.battMv = (uint16_t)battMv;
+  r.reason = reason;
+  r.dist = reason == 'L' ? d : 0xFF;
+  r.flags = (screenOn ? SENSEV_FL_SCREEN : 0) | (slept ? SENSEV_FL_SLEPT : 0) | (sensorMuted ? SENSEV_FL_MUTED : 0);
+  r.pad = 0;
+  r.segMs = seg;
+}
+
 static void readInterrupt() {
   uint8_t intReg;
   sensorReadMs = millis();
@@ -1031,18 +1161,22 @@ static void readInterrupt() {
   uint8_t reason = intReg & 0x0F;
 
   if (reason == 0x01) {
+    sensEvNote('N', 0, 0xFF);
     onNoiseHigh();
   } else if (reason == 0x04) {
+    sensEvNote('D', 0, 0xFF);
     onDisturber();
   } else if (reason == 0x08) {
-    delay(5);
+    if (!irqModeActive()) delay(5);                  // polling: let the result registers settle; the IRQ path already waited
     uint32_t e;
     uint8_t d;
-    if (!readEnergyOk(e) || !readRegOk(0x07, d)) {   // the INT read already cleared the event: it is lost
+    if (!readStrikeOk(e, d)) {                       // the INT read already cleared the event: it is lost
+      sensEvNote('L', 0, 0xFF);
       LOG.println("[I2C] strike read failed - strike dropped");
       return;
     }
-    d &= 0x3F;                                       // 0 = unknown, 1 = overhead, 0x3F = out of range
+    sensEvNote('L', e, d);
+    // d: 0 = unknown, 1 = overhead, 0x3F = out of range
     if (sensorMuted) LOG.printf("[MUTED] sensor strike ignored: %u km, energy %lu\n", d, (unsigned long)e);
     else onRealStrike(e, d);
   }
@@ -1131,23 +1265,11 @@ const char* alertName(AlertStage a) {
   return a == ALERT_SHELTER ? "SHELTER" : a == ALERT_ACTIVITY ? "ACTIVITY" : "IDLE";
 }
 
-// Strikes in the last 15 min: any kind (anyN) and without the out-of-range ones (nearN).
-// Unknown-distance strikes count in both.
-void alertCounts(const Stats &S, uint32_t now, int &anyN, int &nearN) {
-  anyN = 0; nearN = 0;
-  for (int i = 0; i < S.histCount; i++) {
-    int idx = (S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX;
-    if (now - S.hist[idx].t > ALERT_WINDOW_MS) continue;
-    anyN++;
-    if (S.hist[idx].d != DIST_OOR) nearN++;
-  }
-}
-
 // SHELTER: 30-30 countdown running, or 5+ strikes in 15 min (out-of-range excluded).
 // ACTIVITY: otherwise any strike in 15 min. Only time clears it: there is no dismiss.
 AlertStage alertCompute(const Stats &S, uint32_t now, char* why, size_t whyN) {
-  int anyN, nearN;
-  alertCounts(S, now, anyN, nearN);
+  const HistSummary &hs = histSummary(S, now);
+  int anyN = hs.anyN, nearN = hs.nearN;
   AlertStage next = ALERT_IDLE;
   if (S.clearRunning) {
     next = ALERT_SHELTER; snprintf(why, whyN, "30-30 countdown");
@@ -1208,6 +1330,8 @@ void loop() {
   navTick(now);
   CRUMB(CS_BATT);
   battTick(now);
+  battLogTick(now);
+  sleepCycleTick(now);
   CRUMB(CS_PERSIST);
   persistTick(now);
   CRUMB(CS_NET);

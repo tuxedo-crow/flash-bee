@@ -43,6 +43,91 @@ const char* sleepBlocker(uint32_t now) {
 #endif
 }
 
+static const char* const SC_NAME[SC_MODES] = { "plain", "allon" };
+
+// The normal light sleep keeps these power domains ON: with them on, the AS3935 reports no false INT_L on battery
+// (plain sleep: 28.3/h). Each entry is there only if the IDF header declares the domain for the C3.
+static const PdEntry PD_KEEP[] = {
+  { ESP_PD_DOMAIN_XTAL, "XTAL" },
+#if SOC_PM_SUPPORT_RC_FAST_PD
+  { ESP_PD_DOMAIN_RC_FAST, "RC_FAST" },
+#endif
+#if SOC_PM_SUPPORT_CPU_PD
+  { ESP_PD_DOMAIN_CPU, "CPU" },
+#endif
+#if SOC_PM_SUPPORT_VDDSDIO_PD
+  { ESP_PD_DOMAIN_VDDSDIO, "VDDSDIO" },
+#endif
+};
+
+// on: the four domains stay powered in the next light sleep. off: back to AUTO (always before deep sleep, which must not
+// keep the XTAL or the CPU powered, and after every wake).
+void sleepDomainsKeep(bool on) {
+  for (const PdEntry& e : PD_KEEP) esp_sleep_pd_config(e.dom, on ? ESP_PD_OPTION_ON : ESP_PD_OPTION_AUTO);
+}
+
+// End of the current mode period: add its battery change to the per-mode sum when both readings are valid and no USB host was seen.
+static void sleepCycleEndPeriod(uint32_t now) {
+  if (scStartMv && battMv && !scPeriodUsb) {
+    scDvMv[sleepCycleMode] += (int32_t)battMv - (int32_t)scStartMv;
+    scDvN[sleepCycleMode]++;
+    scDvMs[sleepCycleMode] += now - sleepCycleSwitchMs;
+  }
+}
+
+static void sleepCycleBeginPeriod(uint32_t now) {
+  sleepCycleSwitchMs = now;
+  scStartMv = battMv;
+  scPeriodUsb = usbSeenMs && now - usbSeenMs < SLEEP_USB_IDLE_MS;
+}
+
+// `sleep cycle on` test: count the screen-off time per mode, rotate the mode every SLEEP_CYCLE_MS.
+void sleepCycleTick(uint32_t now) {
+  if (!sleepCycleOn) return;
+  bool usbHost = usbSeenMs && now - usbSeenMs < SLEEP_USB_IDLE_MS;   // on a computer the board cannot sleep: that time does not count
+  if (usbHost) scPeriodUsb = true;
+  if (!screenOn && !usbHost) scOffMs[sleepCycleMode] += now - sleepCycleTickMs;
+  sleepCycleTickMs = now;
+  if (now - sleepCycleSwitchMs >= SLEEP_CYCLE_MS) {
+    sleepCycleEndPeriod(now);
+    sleepCycleMode = (sleepCycleMode + 1) % SC_MODES;
+    sleepCycleBeginPeriod(now);
+    LOG.printf("[SLEEP] cycle -> %s\n", SC_NAME[sleepCycleMode]);
+  }
+}
+
+void sleepCycleStart(bool on) {
+  uint32_t now = millis();
+  if (on) {
+    memset(scOffMs, 0, sizeof(scOffMs)); memset(scL, 0, sizeof(scL)); memset(scNH, 0, sizeof(scNH)); memset(scD, 0, sizeof(scD));
+    memset(scDvMv, 0, sizeof(scDvMv)); memset(scDvN, 0, sizeof(scDvN)); memset(scDvMs, 0, sizeof(scDvMs));
+    sleepCycleMode = 0; sleepCycleTickMs = now;
+    sleepCycleBeginPeriod(now);
+    sleepCycleRan = true;
+    LOG.print("[SLEEP] mode allon sets ON:");
+    for (const PdEntry& e : PD_KEEP) LOG.printf(" %s", e.name);
+    LOG.println();
+  } else if (sleepCycleOn) {
+    sleepCycleEndPeriod(now);
+  }
+  sleepCycleOn = on;
+}
+
+// One line: state, then per mode the screen-off minutes, the interrupts counted in them and the cell drift.
+void sleepCyclePrint(const char* tag) {
+  if (!sleepCycleRan) return;
+  LOG.printf("%s cycle %s mode=%s", tag, sleepCycleOn ? "on" : "off", SC_NAME[sleepCycleMode]);
+  for (uint8_t m = 0; m < SC_MODES; m++) {
+    double h = scOffMs[m] / 3600000.0;
+    LOG.printf(" | %c %s: %.1f min screen-off, intL=%lu (%.1f/h) intNH=%lu intD=%lu", 'A' + m, SC_NAME[m],
+               scOffMs[m] / 60000.0, (unsigned long)scL[m], h > 0 ? scL[m] / h : 0.0,
+               (unsigned long)scNH[m], (unsigned long)scD[m]);
+    if (scDvN[m] && scDvMs[m]) LOG.printf(" dV=%.1f mV/h (%lu periods)", 2.0 * scDvMv[m] / (scDvMs[m] / 3600000.0), (unsigned long)scDvN[m]);
+    else LOG.print(" dV=n/a");
+  }
+  LOG.println();
+}
+
 static double slpPct(uint64_t asleepUs, uint64_t spanMs) {
   return spanMs ? 100.0 * (double)asleepUs / ((double)spanMs * 1000.0) : 0.0;
 }
@@ -54,6 +139,10 @@ void sleepStatus(const char* tag) {
              tag, sleepEnabled, sleepUsb, why ? "blocked(" : "allowed", why ? why : "", why ? ")" : "",
              (unsigned long)slpCount, (unsigned long)(slpUs / 1000000ULL), slpPct(slpUs, uptimeMs()),
              (unsigned long)slpWTimer, (unsigned long)slpWIrq, (unsigned long)slpWTouch, (unsigned long)slpWOther);
+  LOG.printf("%s intL=%lu (after wake <2s=%lu <10s=%lu <60s=%lu) intD=%lu intNH=%lu screenOff intL=%lu\n", tag,
+             (unsigned long)sevL, (unsigned long)sevLw2, (unsigned long)sevLw10, (unsigned long)sevLw60,
+             (unsigned long)sevD, (unsigned long)sevNH, (unsigned long)sevLScrOff);
+  sleepCyclePrint(tag);
 }
 
 #if USE_IRQ_TUNING
@@ -66,8 +155,13 @@ static void lightSleepOnce() {
   gpio_wakeup_enable(tp, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(SLEEP_MAX_MS * 1000ULL);
+  uint32_t enterMs = millis();
+  if (!lastWakeMs || enterMs - lastWakeMs > 3000UL) sleepRunMs = enterMs;   // a new run of sleeps (the board was awake before)
+  bool keep = !(sleepCycleOn && sleepCycleMode == 0);   // normal: domains ON; only the `plain` control of the cycle test leaves them AUTO
+  if (keep) sleepDomainsKeep(true);
   int64_t t0 = esp_timer_get_time();
   esp_err_t err = esp_light_sleep_start();           // ESP_ERR_SLEEP_REJECT: a wake source was already active
+  if (keep) sleepDomainsKeep(false);                 // AUTO again after every wake
   uint64_t us = (uint64_t)(esp_timer_get_time() - t0);
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   gpio_wakeup_disable(irq);                          // back to plain inputs: no level interrupt type left behind
@@ -106,15 +200,27 @@ static void lightSleepOnce() {
                (unsigned long)slpWinIrq, (unsigned long)slpWinTouch, (unsigned long)slpCount, slpPct(slpUs, uptimeMs()));
     slpWinN = 0; slpWinUs = 0; slpWinIrq = 0; slpWinTouch = 0;
   }
+  lastSegMs = us / 1000ULL > 0xFFFEULL ? (uint16_t)0xFFFE : (uint16_t)(us / 1000ULL);
+  lastSegIrq = gpioWake && irqHigh;
+  lastWakeMs = millis() ? millis() : 1;              // 0 means "never slept"; sensEvNote times INT_L against this
 }
 #endif
 
 // End of every loop pass: the normal rest, or one light sleep.
 void restOrSleep() {
   uint32_t now = millis();
-  if (usb_serial_jtag_is_connected()) usbSeenMs = now;
   if (now - usbListenMs >= SLEEP_LISTEN_EVERY_MS) usbListenMs = now;
-  if (sleepBlocker(now)) { CRUMB(CS_REST); waitSampling(50); return; }
+  if (usb_serial_jtag_is_connected()) usbSeenMs = now;
+  if (sleepBlocker(now)) {
+    CRUMB(CS_REST);
+    uint32_t restMs = 50;
+    if (screenOn && uiAnimating()) {             // rest only until the next animated frame is due (Main, flash-to-bang timer)
+      int32_t left = (int32_t)(uiNextFrameMs - now);
+      restMs = left < 1 ? 1 : (left > 50 ? 50 : (uint32_t)left);
+    }
+    waitSampling(restMs);
+    return;
+  }
 #if USE_IRQ_TUNING
   CRUMB(CS_SLEEP);
   lightSleepOnce();

@@ -51,6 +51,8 @@ This repo uses the same hardware and adds new firmware. The original shows a dis
 
 **Battery and reliability**
 - The screen switches off after a set time and the processor sleeps between checks. A strike or a touch wakes it at once.
+- Below 3.45 V it switches itself off to protect the cell, checks for a charger every 10 minutes and starts again once charged.
+- A battery run log (`battlog`) records the cell voltage, screen time and sleep time every 10 minutes.
 - A watchdog restarts the device if it ever hangs. It no longer freezes while plugged into a computer.
 
 **Connected (optional)**

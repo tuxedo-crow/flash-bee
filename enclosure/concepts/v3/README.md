@@ -27,7 +27,7 @@ Renders: `v3_front.png` and `v3_side.png` (the concept), `v2_front.png` and `v2_
 
 - The angled shoulders collide with the sensor in its v2 position. At the top corners the inner wall is at about x 22.6, but the board reaches x 26.25. Changes 3 and 5 must be done together.
 - The new split line means the screw bosses and the lever post must move.
-- The stub adds about 15 mm to the height.
+- The stub adds about 20 mm to the height.
 - Known rough spot: where the frame neck meets the bezel ring, slivers of yellow show. The grip bars could also be bigger.
 - The v2 hardware assumptions are still not checked (lever fork, sniffer outline, sensor board size). Print a fit test first.
 

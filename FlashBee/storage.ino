@@ -4,6 +4,7 @@
 //       network (net.ino): wSsid wPass otaPass mHost mPort mUser mPass mPfx haDisc net.
 //       gain and mnl are old keys: the profile decides both now, they are ignored (and left in place).
 //       bootCount, crashCount (u32), lastCrash (u8): restart diagnostics, written once per boot.
+//       blm (blob, BattLogMeta), bl0..bl11 (blobs of 24 BattLogEntry): the battery run log (battery.ino); kept by factoryReset and diag reset.
 //       crumb (blob, struct Crumb): where the loop was at the last crash; written on a crash boot only.
 //       tunCap (u8 0-15, antenna TUN_CAP; absent = never tuned), lcoHz (u32, LCO measured at that cap).
 //       splash (string, max 31 chars: owner dedication line on the boot splash; kept by factoryReset like tunCap).
@@ -97,7 +98,7 @@ void persistTick(uint32_t now) {
 
 void persistFlush(const char* why) { persistWrite(why); }
 
-// Real strikes only (called from pollSensor, never from the demo).
+// Real strikes only (called from onRealStrike: the sensor or the console, never the demo).
 void recordsOnStrike(uint32_t e, uint8_t d, uint32_t now) {
   rec.total++;
   if (!stormSeen || now - stormLastMs >= STORM_GAP_MS) {
@@ -129,6 +130,7 @@ void resetRecords() {
   // Also drop the live real-strike session (history, bins, ticker, 30-30 countdown, ALL CLEAR banner), as a
   // reboot would. The demo's Stats are not touched. alertUpdate() logs the SHELTER/ACTIVITY -> IDLE change.
   memset(&realStats, 0, sizeof(realStats));
+  histInvalidate(realStats);
   LOG.println("[REC] reset (records, strike history and 30-30 countdown cleared)");
   alertUpdate(millis());
   persistFlush("reset");
@@ -167,6 +169,8 @@ void screenWake(const char* why) {
   delay(120);                                      // the panel needs 120 ms after SLPOUT
   tft.writecommand(TFT_CMD_DISPON);
   screenOn = true;
+  if (blWakes < 255) blWakes++;
+  if (!strcmp(why, "touch") && blTouch < 255) blTouch++;
   uiDirty = true;
   drawUI();                                        // a fresh frame before the light comes on
   applyBrightness();
@@ -214,6 +218,7 @@ void crumbText(const Crumb& c, char* b, size_t n) {
 // Once per boot: log the reset reason and keep the counters in NVS.
 void bootDiag() {
   esp_reset_reason_t r = esp_reset_reason();
+  bootReason = (uint8_t)r;
   LOG.printf("[BOOT] build %s %s\n", BUILD_GIT, BUILD_DATE);
   LOG.printf("[BOOT] reset reason: %s\n", resetName((uint8_t)r));
   bool crash = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT);

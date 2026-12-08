@@ -50,8 +50,6 @@
 #define NF_DEFAULT 2                     // noise floor after init and after "reset filters"
 #define NF_MAX 7                         // INT_NH at this floor = the environment is too noisy to trust
 #define NF_RAISE_INTERVAL      2000UL    // min time between noise-floor raises (INT_NH stays asserted)
-#define WD_MIN 2                         // AS3935 defaults; lower is more sensitive than the datasheet
-#define SR_MIN 2
 
 // -- Storm tracking ------------------------------------------------------
 #define STALE_MS          900000UL       // AS3935 purges its distance statistics after 15 min
@@ -97,6 +95,8 @@
 
 // -- Light sleep while the screen is off (power.ino) ---------------------------------
 #define SLEEP_MAX_MS          1000UL     // timer wake: the periodic work (sensor poll, decay, battery, NVS) still runs about once a second
+#define SLEEP_CYCLE_MS      600000UL     // `sleep cycle on` (test): each of the SC_MODES modes runs this long
+#define SC_MODES                 2       // plain, allon
 #define SLEEP_USB_IDLE_MS     2000UL     // no SOF from a USB host this long = no computer (a charger never sends SOF)
 #define SLEEP_LISTEN_EVERY_MS 30000UL    // light sleep switches the USB pad off: stay awake this often ...
 #define SLEEP_LISTEN_MS       500UL      // ... this long, so a computer plugged in meanwhile can enumerate
@@ -123,6 +123,16 @@
 #define SWIPE_MAX_MS     1000          // ... within this time, and |dx| >= 2 * |dy|
 #define EVQ_LEN          4
 
+// -- Main page frame cap ---------------------------------------------------------
+#define MAIN_FRAME_MS    33UL          // Main renders about 30 fps: the rings move about 1 px per frame
+#define MAIN_FULL_MS     250UL         // full-frame push interval on Main; in between only the ring box is pushed
+// Ring box: the r<=91 square around CX,CY (the rings span r 8..90). 183 x 183 x 2 B = 67 KB = about 16 ms at 40 MHz (one window, see pushRingBox),
+// against about 23 ms for the full 240 x 240 frame. drawUI() clamps the height to the sprite (sprH).
+#define RING_BOX_X       29
+#define RING_BOX_Y       29
+#define RING_BOX_W       183
+#define RING_BOX_H       183
+
 // -- Navigation ----------------------------------------------------------
 #define PAGE_IDLE_MS     120000UL      // non-Main pages return to Main after 2 min without touch
 
@@ -143,12 +153,13 @@ static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
 #define BATT_READ_MS     10000UL
 #define BATT_LOG_MS      60000UL
 #define BATT_SAMPLES     16
-#define BATT_MV_MIN      1500          // outside 1500-2300 mV at the pin = no battery reading
-#define BATT_MV_MAX      2300
-#define BATT_SPREAD_MV   200           // samples spread wider than this = floating pin, no reading
 #define BATT_LOW_PCT     15
 #define BATT_CAL_PERMILLE 1031         // ADC reads the divider low: a full cell (charger done) read 2039 mV, so scale to ~2100 mV = 100 %
 #define FLASH_QUIET_MS   500           // no battery read this soon after a screen flash
+// Low-battery cutoff (battery.ino). The reading range, the thresholds and the decisions are in battcut.h (host-tested).
+#include "battcut.h"
+#define BATT_CUT_CHECK_S 600           // deep-sleep timer while cut off: wake, read the battery, sleep again or resume
+#define BATT_CUT_MAGIC   0xC07C0FF5UL  // RTC marker: this deep sleep was a cutoff (checked with the reset reason DEEPSLEEP)
 
 // -- Serial test console / health line --------------------------------------
 #define CON_LINE_MAX     80            // longer lines are discarded
@@ -162,7 +173,7 @@ static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
 
 // -- Network ---------------------------------------------------------------------
 #define NET_STR_MAX        33            // SSID (32) / user names
-#define NET_PASS_MAX       65            // passwords (63) and prefix
+#define NET_PASS_MAX       65            // passwords (63); the topic prefix has NET_PFX_MAX
 #define NET_HOST_MAX       64
 #define NET_PFX_MAX        48
 #define NET_TOPIC_MAX      72
@@ -178,18 +189,30 @@ static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
 #define MQTT_CMD_Q         4             // queued remote commands
 #define NET_OUTQ_N         6             // messages waiting for the net task
 #define NET_TASK_STACK     6144
+#define NET_IDLE_MS        50            // net task: wait this long for a queued message, then run mqtt.loop / keepalive
+#define NET_OFF_MS         200           // net task: poll interval while the network is switched off
 #define MQTT_STALL_MS      10000UL       // one publish / loop call longer than this = wedged link
 #define NET_PAYLOAD_MAX    544
 #define MQTT_DNS_CACHE_MS  300000UL
 #define LOG_RING_N         16            // remote log lines waiting to be published
 #define LOG_LINE_MAX       120
 #define LOG_PUB_PER_LOOP   2             // log lines published per loop pass
+// WiFi driver buffers (net.ino wifiBegin). The Arduino core starts the driver with 32 dynamic RX and 32 dynamic
+// TX buffers, which drained the free heap in the overnight soak. These are the counts used instead.
+#define WIFI_STATIC_RX_BUFS 4
+#define WIFI_DYN_RX_BUFS   10
+#define WIFI_DYN_TX_BUFS   16
 #define OTA_PORT           3232
 #define HA_DISC_COUNT      12            // discovery documents
 
 // -- Types ---------------------------------------------------------------
 #define MAX_TICKS 20
-struct StrikeRec { uint32_t t; uint32_t e; uint8_t d; };
+// One strike: t = millis(); ed packs the energy (bits 20:0, 0..2097151) and the distance code (bits 26:21, 0..0x3F).
+struct StrikeRec { uint32_t t; uint32_t ed; };
+static_assert(sizeof(StrikeRec) == 8, "StrikeRec must stay 8 bytes (two Stats x 256 entries)");
+static inline uint32_t srE(const StrikeRec& r) { return r.ed & 0x1FFFFF; }
+static inline uint8_t srD(const StrikeRec& r) { return (uint8_t)((r.ed >> 21) & 0x3F); }
+static inline uint32_t srPack(uint32_t e, uint8_t d) { return (e & 0x1FFFFF) | ((uint32_t)(d & 0x3F) << 21); }
 
 // One instance for real data, one for the demo.
 struct Stats {
@@ -226,6 +249,17 @@ enum AlertStage : uint8_t { ALERT_IDLE, ALERT_ACTIVITY, ALERT_SHELTER };
 
 enum Trend { TREND_NONE, TREND_APPROACH, TREND_AWAY, TREND_STEADY };
 
+// Everything the UI, alert, MQTT and console need from one Stats history, computed in one scan (histSummary).
+struct HistSummary {
+  int anyN;        // strikes of any kind in the last ALERT_WINDOW_MS (unknown distance counts)
+  int nearN;       // the same without the out-of-range ones
+  int rangeN;      // in-range strikes with a known distance in the last STALE_MS
+  bool capped;     // the history is full and its oldest entry is still inside the window: counts may be short
+  Trend trend;     // least-squares trend over the last TREND_WINDOW_MS
+};
+#define HIST_CACHE_MS 250UL             // a cached HistSummary is recomputed after this long
+struct HistCache { HistSummary h; uint32_t at; int head, count, strikes; bool valid; };
+
 // Crash breadcrumb (RTC_NOINIT, survives watchdog/panic resets). Stage = where the loop is, evt = last notable event.
 #define CRUMB_MAGIC 0xF1A5BEE1UL
 enum CrumbStage : uint8_t { CS_BOOT, CS_CONSOLE, CS_TOUCH, CS_DEMO, CS_SENSOR, CS_STATS, CS_ALERT, CS_SCREEN, CS_UITICK,
@@ -238,6 +272,59 @@ struct Crumb {
   uint32_t upS;         // uptime seconds at the start of the last pass
   uint8_t stage, page, evt, net;   // net = 1 when the net task was inside a network call (netBusySince != 0)
 };
+
+// Battery run log (battery.ino, NVS): one entry per BLOG_INTERVAL_MS in a ring of BLOG_N entries, so a run that ends
+// with a flat battery can still be read afterwards. Stored as BLOG_N / BLOG_CHUNK blobs (keys bl0..bl11) plus "blm".
+#define BLOG_INTERVAL_MS 600000UL       // one entry per 10 min
+#define BLOG_N           288            // ring size: 48 h
+#define BLOG_CHUNK       24             // entries per NVS blob (24 x 8 = 192 bytes), so 12 keys bl0..bl11
+#define BLOG_MAGIC       0xB10600D1UL   // "blm" meta is valid only with this magic
+#define BLOG_FL_WIFI     0x01           // WiFi associated at any time in the interval
+#define BLOG_FL_USB      0x02           // a USB host (SOF) seen in the interval
+#define BLOG_FL_SHELTER  0x04           // alert SHELTER at any time
+#define BLOG_FL_ACTIVITY 0x08           // alert ACTIVITY at any time
+#define BLOG_FL_DEMO     0x10           // demo on at any time
+#define BLOG_FL_FIRST    0x20           // first entry of this boot (extra = reset reason); bits 7:6 = cfg.bright
+struct BattLogEntry {                   // 8 bytes
+  uint8_t boot;                         // bootCount & 0xFF
+  uint8_t mv;                           // (battMv - 1500) / 4 clamped 0..254, 0xFF = no reading; pin mV = 1500 + 4 * mv, cell = 2x
+  uint8_t scrPct;                       // % of the interval with the screen on
+  uint8_t slpPct;                       // % of the interval in light sleep
+  uint8_t strikes;                      // real strikes (sensor and console, never demo), capped 255
+  uint8_t wakes;                        // screen wakes from off, capped 255
+  uint8_t flags;                        // BLOG_FL_*, bits 7:6 = cfg.bright
+  uint8_t extra;                        // first entry of a boot: esp_reset_reason; else screen wakes by touch (capped)
+};
+struct BattLogMeta { uint16_t head; uint16_t count; uint32_t magic; };   // head = next slot, count = entries stored
+static_assert(sizeof(BattLogEntry) == 8, "BattLogEntry must be 8 bytes");
+static_assert(sizeof(BattLogMeta) == 8, "BattLogMeta must be 8 bytes");
+static_assert(BLOG_N % BLOG_CHUNK == 0, "BLOG_N must be a multiple of BLOG_CHUNK");
+
+// Sensor event ring (RAM only, console `sensev`): the last SENSEV_N AS3935 interrupts, to see whether INT_L follows light-sleep wakes.
+#define SENSEV_N         16
+#define SENSEV_NONE      0xFFFFFFFFUL   // sinceWakeMs / sinceRunMs: the board never slept
+#define SENSEV_FL_SCREEN 0x01           // screen on at the event
+#define SENSEV_FL_SLEPT  0x02           // the board light-slept within the 60 s before
+#define SENSEV_FL_MUTED  0x04           // `mute on` was set (counted, but kept out of records and alerts)
+#define SENSEV_SEG_NONE  0xFFFF         // SensEv.segMs: the event did not end a light sleep
+struct SensEv {                         // 24 bytes
+  uint32_t upS;                         // uptime in seconds
+  uint32_t sinceWakeMs;                 // ms since the end of the last light sleep (SENSEV_NONE = never slept)
+  uint32_t sinceRunMs;                  // ms since the current run of sleeps began (the board went to sleep and stayed there)
+  uint32_t energy;                      // INT_L only
+  uint16_t battMv;                      // smoothed pin mV at the event, 0 = no reading
+  uint8_t reason;                       // 'L' lightning, 'D' disturber, 'N' noise too high
+  uint8_t dist;                         // INT_L: distance code, 0xFF = the strike read failed; else 0xFF
+  uint8_t flags;                        // SENSEV_FL_*
+  uint8_t pad;
+  uint16_t segMs;                       // the IRQ ended a light sleep: ms the board had been asleep (= time from sleep entry to the
+                                        // interrupt); SENSEV_SEG_NONE = the event did not end a sleep
+};
+static_assert(sizeof(SensEv) == 24, "SensEv must be 24 bytes");
+
+// One power domain kept ON during light sleep (power.ino PD_KEEP / sleepDomainsKeep).
+#include <esp_sleep.h>
+struct PdEntry { esp_sleep_pd_domain_t dom; const char* name; };
 
 // Heap low-water ring (RTC_NOINIT like the crumb): one entry each time esp_get_minimum_free_heap_size() falls by HEAPLOW_STEP.
 #define HEAPLOW_MAGIC 0xF1A5BEE2UL

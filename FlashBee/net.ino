@@ -1,5 +1,5 @@
 // -- Network: WiFi, OTA, MQTT, Home Assistant discovery, remote log and remote commands --------------------
-// Nothing here may block loop() for long (the task watchdog reboots after 8 s, the UI runs at ~20 fps):
+// Nothing here may block loop() for long (the task watchdog reboots after 8 s, one loop pass takes about 70 ms):
 //   - WiFi.begin() runs once per attempt; an attempt that fails after WIFI_ATTEMPT_MS backs off 5 s doubling to 60 s.
 //   - MQTT: TCP connect <= 1.5 s, CONNACK wait <= 2 s (PubSubClient socket timeout), backoff 5 s doubling to 60 s.
 //   - A hostname (not an IP) is resolved in a small task, so a dead DNS server cannot stall the loop.
@@ -119,7 +119,9 @@ void mqttCallback(char* topic, uint8_t* payload, unsigned int len) {
   xQueueSend(netCmdQ, line, 0);
 }
 
-// Commands that could cut the device off, hang it or dump the screen are refused when they arrive over MQTT.
+// Commands that could cut the device off, hang it, dump the screen, wipe the records (resetrec also clears a live
+// SHELTER and the 30-30 countdown) or write NVS from outside are refused when they arrive over MQTT. The setter
+// forms of wifi, ota, mqtt, sleep, sensev, battcut and splash are refused too: only their no-argument status form (plus `mqtt dump`) runs.
 bool conMqttAllowed(const char* raw) {
   char t0[12] = "", t1[12] = "";
   int k = 0;
@@ -132,10 +134,11 @@ bool conMqttAllowed(const char* raw) {
     t[i] = '\0';
   }
   if (!strcmp(t0, "factory") || !strcmp(t0, "hang") || !strcmp(t0, "shot") || !strcmp(t0, "mqttcmd") || !strcmp(t0, "tune")
-      || !strcmp(t0, "fault") || !strcmp(t0, "strike") || !strcmp(t0, "burst")) return false;
+      || !strcmp(t0, "fault") || !strcmp(t0, "strike") || !strcmp(t0, "burst") || !strcmp(t0, "resetrec")) return false;
   if (!strcmp(t0, "wifi") || !strcmp(t0, "ota")) return t1[0] == '\0';          // status only
   if (!strcmp(t0, "mqtt")) return t1[0] == '\0' || !strcmp(t1, "dump");         // status and dump only
-  if (!strcmp(t0, "sleep")) return t1[0] == '\0';                                // status only
+  if (!strcmp(t0, "battcut")) return t1[0] == '\0';                              // status only (`battcut test` powers the device off)
+  if (!strcmp(t0, "sleep") || !strcmp(t0, "splash") || !strcmp(t0, "battlog") || !strcmp(t0, "sensev")) return t1[0] == '\0';     // status only
   return true;
 }
 
@@ -370,7 +373,12 @@ static void netTaskFn(void*) {
   mqtt.setKeepAlive(30);
   mqtt.setBufferSize(MQTT_BUF_SIZE);
   for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(10));
+    // Pacing: offline = slow poll. Connected = sleep until the loop queues a message (peek only: the receive loop
+    // below takes it) or NET_IDLE_MS passes, which is often enough for mqtt.loop(), the keepalive and commands.
+    // Not connected = plain delay: a stale message in the queue must not turn this into a busy loop.
+    if (!netTaskRun)            vTaskDelay(pdMS_TO_TICKS(NET_OFF_MS));
+    else if (mqtt.connected())  xQueuePeek(netOutQ, &m, pdMS_TO_TICKS(NET_IDLE_MS));
+    else                        vTaskDelay(pdMS_TO_TICKS(NET_IDLE_MS));
     uint32_t now = millis();
     if (netStallS) {                                    // test hook: block inside the net task
       uint32_t sec = netStallS;
@@ -578,6 +586,24 @@ static void wifiBegin() {
   if (!wifiRadioOn) {
     WiFi.persistent(false);                           // credentials live in our NVS keys, not the WiFi library's
     WiFi.setHostname(devHost);
+    // Own driver init before the core's: the core's wifiLowLevelInit() calls esp_wifi_init() with 32 dynamic RX and
+    // 32 dynamic TX buffers, and that drained the free heap in the overnight soak. esp_wifi_init() does nothing
+    // (returns ESP_OK) once the driver is initialised, so the core's call after WiFi.mode() then changes nothing.
+    // Network.begin() (idempotent) creates the netif layer and the default event loop the driver needs first.
+    {
+      Network.begin();
+      wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
+      wc.static_tx_buf_num = 0;
+      wc.dynamic_tx_buf_num = WIFI_DYN_TX_BUFS;
+      wc.tx_buf_type = 1;                             // dynamic
+      wc.cache_tx_buf_num = 4;
+      wc.static_rx_buf_num = WIFI_STATIC_RX_BUFS;
+      wc.dynamic_rx_buf_num = WIFI_DYN_RX_BUFS;
+      if (wc.rx_ba_win > wc.dynamic_rx_buf_num) wc.rx_ba_win = wc.dynamic_rx_buf_num;
+      esp_err_t we = esp_wifi_init(&wc);
+      LOG.printf("[WIFI] driver init: RX %d static + %d dynamic, TX %d dynamic (err 0x%x)\n", WIFI_STATIC_RX_BUFS,
+                 WIFI_DYN_RX_BUFS, WIFI_DYN_TX_BUFS, (unsigned)we);
+    }
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);                     // we drive the retries (backoff), the driver does not
     // Modem power save off: with it on, the AP holds broadcast/multicast frames until each DTIM beacon and the
