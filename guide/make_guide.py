@@ -620,8 +620,8 @@ def guide_story(toc):
               "The percentage follows a lithium-ion discharge curve: <b>100 % at 4.20 volts, 15 % at 3.70 volts, "
               "0 % at 3.30 volts</b>. Under 15 % the battery turns red-orange: charge it soon.",
               "A full charge lasts <b>about 10 hours with WiFi on</b>. (In one test night it ran unplugged for about "
-              "9.3 hours on its 400 mAh battery and was still going.) How long it lasts with WiFi off has not been "
-              "measured yet. A shorter screen-off time and lower brightness help.",
+              "9.3 hours on its 400 mAh battery and was still going.) With WiFi off and the screen mostly off it lasts "
+              "<b>about 14 hours</b> (one test: 13 hours 50 minutes). A shorter screen-off time and lower brightness help.",
               "To charge, plug a USB-C cable into Flash Bee and into a USB charger. <b>The power switch must be ON</b>: "
               "the switch sits between the battery and the charger, so with the switch off the battery is not "
               "connected and does not charge.",
@@ -838,7 +838,7 @@ def guide_story(toc):
             "program, uploads it and opens the serial monitor."),
           *bullets([
               "Switch Flash Bee on, plug it into the Mac, and <b>tap the screen</b> so it is awake. (While the screen is "
-              "off it can go into light sleep, which switches its USB port off.)",
+              "off its USB port can be off.)",
               "Open Terminal, go to the project folder, and run:",
           ]),
           P("bash flash.sh c3", CODE),
@@ -942,9 +942,9 @@ def guide_story(toc):
               "the finger kept still.",
               "It draws each frame into an off-screen buffer (a sprite), then copies it to the display in one go, "
               "which avoids flicker.",
-              "<b>Light sleep</b> (CPU paused, memory kept): while the screen is off, WiFi is off and no computer is "
-              "plugged in, the XIAO sleeps between checks. It wakes at least once a second, and at once on an IRQ "
-              "signal or a touch. While asleep its USB port is off, so a computer may not see it: tap the screen first.",
+              "<b>Light sleep</b> (CPU paused, memory kept) is built in but switched off: on battery it made the "
+              "sensor report lightning that was not there. The serial command <b>sleep on</b> turns it on until the "
+              "next restart; its USB port is then off while it sleeps.",
               "If the program hangs, a <b>watchdog</b> timer (which the program must keep resetting) restarts it "
               "within 8 seconds.",
           ]),
@@ -960,7 +960,7 @@ def guide_story(toc):
                  ["Touch: pages, settings, demo", "The original did not use the touchscreen at all."],
                  ["Sensor profiles (AUTO, STATION, PORTABLE, STORMCHASE)", "Replace the old Indoor/Outdoor choice. Each profile sets the sensor up for where you are and how closely you are watching."],
                  ["Two-step alert: ACTIVITY and SHELTER", "So the screen tells you what to do, not just what the numbers are."],
-                 ["Screen-off timer and light sleep", "Saves battery without missing a strike."],
+                 ["Screen-off timer", "Saves battery without missing a strike."],
                  ["Battery % from a lithium battery curve", "The old straight-line formula showed 0 % after 7.7 hours while the battery still had more than an hour left."],
                  ["Sensor-lost recovery, settings check, watchdog", "It recovers by itself instead of freezing."],
                  ["Miles, battery %, brightness", "Settings you can change without a computer."]],
@@ -995,7 +995,7 @@ def guide_story(toc):
           table([["What you see", "What to do"],
                  ["\"waiting...\" for hours or days", "Normal. It only shows numbers when there is lightning within about 25 miles. Try the demo to check the screen works."],
                  ["Lots of false strikes on a clear day", "You are probably near something electrically noisy. Move away from computers, chargers and LED lights, "
-                  "make sure the profile is on AUTO (not STORMCHASE), then tap RESET FILTERS on the Nerd stats page."],
+                  "make sure the profile is on AUTO (not STORMCHASE), then tap RESET FILTERS on the Nerd stats page. A low battery can also give a false alert."],
                  ["Misses a storm you can hear", "Put it near a window: metal roofs and walls block the signal. STATION waits for 5 strikes in 15 minutes before it reports, "
                   "and STATION and PORTABLE ignore disturbers. If you are watching the storm yourself, try STORMCHASE for a while."],
                  ["Stays deaf after a noisy spell, or says ENV TOO NOISY", "Move away from the noise, then tap RESET FILTERS on the Nerd stats page."],
@@ -1006,7 +1006,7 @@ def guide_story(toc):
                  ["Battery shows \"--\"", "Switch it on: with the switch off, the battery is not connected, even on USB. If it still shows \"--\", the KE switch on the display board must be set ON, which means opening the case (chapter 6, step 3)."],
                  ["Battery jumps up when plugged in, or shows 100 % too soon", "Normal: on the charger the reading is too high. Leave it plugged in a while after 100 %. The number is right again on battery."],
                  ["Does not charge", "The power switch must be ON while it is plugged in."],
-                 ["The computer does not see Flash Bee", "Tap the screen: while the screen is off it can be in light sleep, with its USB port off. Use a data cable, not a charge-only one."],
+                 ["The computer does not see Flash Bee", "Use a data cable, not a charge-only one, and check the switch is on."],
                  ["Screen is stuck or acting strangely", "Switch off, wait 5 seconds, switch on. Your records and settings are kept."],
                  ["Magenta ring and DEMO - NOT REAL", "Demo mode is on. Hold a finger still on the screen for 3 seconds to stop it, or switch off and on."]],
                 [2.0 * inch, CW - 2.0 * inch], cell=CELLS, cellb=CELLSB, pad=3),
@@ -1117,7 +1117,7 @@ def quick_story():
               "While it is plugged in, the battery number reads too high. It shows 100 % before the battery is full, "
               "so leave it plugged in a while longer. Unplugged, the number is right.",
               "When the battery turns red-orange (under 15 %), charge it soon. A full battery lasts about 10 hours "
-              "(tested with WiFi on).",
+              "with WiFi on and about 14 hours with WiFi off.",
               ]),
 
          P("6. Try the demo", QH),

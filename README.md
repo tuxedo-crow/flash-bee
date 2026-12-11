@@ -27,7 +27,7 @@ This repo uses the same hardware and adds new firmware. The original shows a dis
 | All-time records (closest, strongest, biggest storm), kept when switched off | | ✓ |
 | Demo mode | rebuild the firmware | ✓ hold the screen 3 s |
 | Battery percentage, screen-off timer, brightness | | ✓ |
-| Battery life (400 mAh) | 6-7 h (gokux's figure) | about 10 h with WiFi on (one measured night); longer with WiFi off, not measured yet |
+| Battery life (400 mAh) | 6-7 h (gokux's figure) | about 10 h with WiFi on (one measured night); about 14 h with WiFi off (one measured run) |
 | WiFi, over-the-air updates, MQTT, Home Assistant | | ✓ optional, off by default |
 | Illustrated user guide, quick start and build guide (PDF) | the instructable | ✓ |
 
@@ -76,7 +76,7 @@ The build is the "Build your own" chapter of [`Flash Bee Guide.pdf`](Flash%20Bee
 
 ## What has been tested
 
-- **In use:** gokux's case, wired by soldering, running this firmware on a XIAO ESP32-C3. This includes WiFi, Home Assistant, light sleep and antenna tuning.
+- **In use:** gokux's case, wired by soldering, running this firmware on a XIAO ESP32-C3. This includes WiFi, Home Assistant, light sleep (now off by default: on battery it gave false lightning alerts) and antenna tuning.
 - **Printed and working:** a one-piece travel case with a print-in-place hinge and a magnetic clasp (`enclosure/flashbee_travel_case.scad`).
 - **A possible direction, not printed:** a solderless case (`enclosure/flashbee_case.scad`) that links the sensor through the display's microSD slot, so the only soldering left is four pad bridges on the sensor.
 

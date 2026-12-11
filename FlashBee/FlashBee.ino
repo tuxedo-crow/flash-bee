@@ -171,7 +171,7 @@ uint32_t healthMaxFrameUs = 0;         // longest draw + push
 uint32_t uiNextFrameMs = 0;            // millis() when the next Main frame is due (set by drawUI, read by restOrSleep)
 
 // -- Light sleep (power.ino; counters are RAM only, since boot) ---------------------
-bool sleepEnabled = true;              // console `sleep on|off` (not saved)
+bool sleepEnabled = false;             // off by default: on battery below about 4.05 V light sleep gives false strikes (README "Light sleep"); console `sleep on|off` (not saved)
 bool sleepUsb = false;                 // console `sleep usb on`: sleep with a USB host attached (test; the host loses the port)
 uint32_t usbSeenMs = 0;                // last loop pass that saw SOF from a USB host
 uint32_t usbListenMs = 0;              // start of the last USB listen window
