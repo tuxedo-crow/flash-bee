@@ -448,7 +448,7 @@ def guide_story(toc):
         return str(toc.get(title, ""))
 
     CH = ["What is Flash Bee?", "How the sensor detects lightning", "Using Flash Bee",
-          "Storm safety and the 30-30 rule", "Experiments and reference", "Build your own Flash Bee",
+          "Storm safety and the timer", "Experiments and reference", "Build your own Flash Bee",
           "How the firmware works", "Troubleshooting and care"]
     s = [NextPageTemplate("body"), PageBreak()]
 
@@ -472,7 +472,7 @@ def guide_story(toc):
               "go indoors now.",
               "The screen turns off after a set time to save battery. <b>Touch it</b> to wake it.",
               "<b>Swipe left or right</b> to change pages.",
-              "<b>Hold a finger still on the screen for 3 seconds</b> to start a demo storm. Hold again to stop it.",
+              "<b>Hold a finger still on Main for 3 seconds</b> to start a demo storm. Hold again to stop it.",
               "Charge with a USB-C cable. The switch must be <b>on</b> while it charges.",
               "The two-page <b>Flash Bee Quick Start</b> has the same first steps in bigger print.",
           ])),
@@ -527,8 +527,8 @@ def guide_story(toc):
           table([["On screen", "What it means"],
                  ["Big number + mi", "Distance to the storm. <b>OVERHEAD</b> = less than 1 mile. <b>&gt;25 mi</b> = heard, but too far to measure. <b>--</b> with \"distance unknown\" = a strike the chip could not measure."],
                  ["1m ago", "Time since the last strike. After 15 minutes without a strike the distance turns dim grey: it is an old reading."],
-                 ["3 in 15m", "Strikes with a distance in the last 15 minutes. More strikes = a more active storm."],
-                 ["APPROACHING / STEADY / MOVING AWAY", "Where the storm is going, from the distances of the strikes in the last 10 minutes. Needs at least 3 strikes over 2 minutes."],
+                 ["3 in 15m", "Reports with a distance in the last 15 minutes. A + means there may have been more."],
+                 ["APPROACHING / STEADY / MOVING AWAY", "How the estimated storm distance changed over the last 10 minutes. Needs at least 3 strikes over 2 minutes."],
                  ["STRIKES", "Strikes counted since you switched it on."],
                  ["ENERGY + gauge", "How strong the last strike was. The colour goes from dim red (weak) through orange and gold to white (very strong). The number has no unit; it is the chip's own scale."],
                  ["Energy history bars", "The last 20 strikes, oldest on the left. The gold bar is the newest."],
@@ -540,35 +540,35 @@ def guide_story(toc):
                  ["Green rings", "Two green rings drift in toward the middle while it listens: it is working, not stuck. They do not point at the storm, because the sensor cannot tell which direction a strike came from. They turn red during SHELTER."],
                  ["SENSOR LOST", "A red screen: the sensor stopped answering. Flash Bee tries to reconnect every 3 seconds and the other pages still work."]],
                 [1.75 * inch, CW - 1.75 * inch]),
-          P("When a strike arrives, the whole screen flashes. If the screen was dark, it lights up first.", BODY),
+          P("A strike wakes the screen and makes it flash. Rapid reports can share a flash.", BODY),
           CondPageBreak(3 * inch),
           P("The two-step alert", H2),
           P("At the bottom of the Main page, Flash Bee shows one of three alert states:"),
           table([["State", "What you see", "What it means"],
                  ["Quiet", "The ENERGY HISTORY label", "No lightning detected in the last 15 minutes."],
                  ["<b>ACTIVITY</b>", "A small orange ACTIVITY label", "Lightning was detected in the last 15 minutes, but not close and not many strikes. Keep watching."],
-                 ["<b>SHELTER</b>", "A big flashing red and orange SHELTER banner and a flashing ring (on the other pages, a small flashing SHELTER at the top)", "<b>Go indoors.</b> A strike 10 miles (16 km) or closer in the last 30 minutes, or 5 or more strikes in the last 15 minutes (strikes too far to measure do not count here)."]],
+                 ["<b>SHELTER</b>", "A big flashing red and orange SHELTER banner and a flashing ring (on the other pages, a small flashing SHELTER at the top)", "<b>Go indoors.</b> A strike 10 miles (16 km) or closer in the last 30 minutes, or 5 reports in 15 minutes (unknown distances count, out-of-range reports do not)."]],
                 [1.0 * inch, 2.4 * inch, CW - 3.4 * inch]),
           Spacer(1, 6),
           shelter_screen(),
-          P("The Main page in SHELTER (made-up numbers). You cannot dismiss SHELTER: it goes away by itself when "
-            "the storm has passed. The screen stays on while SHELTER is showing.", CAP),
-          P("Under the banner you see either the all-clear countdown (after a close strike) or how many strikes "
-            "there were in the last 15 minutes. When the countdown reaches zero, <b>ALL CLEAR</b> shows in green "
-            "for a minute. Chapter 4 explains the 30-minute rule behind it."),
+          P("The Main page in SHELTER (made-up numbers). The screen stays on while SHELTER is showing.", CAP),
+          P("Under the banner you see either the countdown or the strike count for the last 15 minutes. "
+            "When the timer ends, a working sensor with no other alert shows <b>ALL CLEAR</b> in green for a minute. "
+            "This only means the timer ended. See chapter 4 before going outside."),
           CondPageBreak(3 * inch),
           P("2. Storm chart", H2),
-          P("The last hour of lightning. Each dot is one strike: <b>left</b> is an hour ago, <b>right</b> is now, "
+          P("Up to 256 reports from the last hour. Only those with a distance get a dot: <b>left</b> is an hour ago, <b>right</b> is now, "
             "<b>low</b> is close, <b>high</b> is far (up to 25 miles). The dot colour shows the strike's energy, and "
-            "the newest dot has a ring around it. The dashed red line is 10 miles. A line of dots sloping <b>down to "
-            "the right</b> means the storm is getting closer. The bars at the bottom count all strikes in each "
+            "the newest dot has a ring around it. The dashed red line is 10 miles. Dots trending <b>down to "
+            "the right</b> suggest a storm is approaching. The bars at the bottom count all strikes in each "
             "5 minutes, so you can see a storm build up and die down."),
           P("3. Flash-to-bang", H2),
-          P("Measure the distance by ear and compare it with the sensor. Tap the big circle the moment you <b>see</b> the "
-            "flash. Tap again the moment you <b>hear</b> the thunder. Flash Bee shows the seconds and the distance "
-            "(about 5 seconds per mile). If the sensor picked up a strike in the last 60 seconds, it shows the "
-            "sensor's distance next to yours, so you can compare. Tap once more to start again. The last 3 results "
-            "stay on screen. If no thunder comes within 60 seconds, it says \"too far to hear\"."),
+          P("From indoors, tap anywhere at the flash and again at the thunder. Divide the seconds by 5 for miles "
+            "or by 3 for kilometres. Below one mile you see two decimals. <b>2.0 s gives 0.40 mi</b> and "
+            "<b>2.2 s gives 0.44 mi</b>. Other distances use one decimal. These are estimates."),
+          P("The last 3 results stay on screen. A sensor reading from the past minute can appear alongside your result. It estimates "
+            "the storm edge. Your taps time one flash. After 60 seconds the timer says “too far to hear”. "
+            "Tap once to get ready, then tap at the next flash."),
           P("4. Records", H2),
           P("All-time records: <b>closest strike</b>, <b>strongest strike</b>, <b>biggest storm</b> (most strikes), "
             "<b>all strikes</b> ever, and <b>number of storms</b>. A new storm starts when there has been no strike for "
@@ -619,21 +619,21 @@ def guide_story(toc):
               "percentage and the battery voltage.",
               "The percentage follows a lithium-ion discharge curve: <b>100 % at 4.20 volts, 15 % at 3.70 volts, "
               "0 % at 3.30 volts</b>. Under 15 % the battery turns red-orange: charge it soon.",
-              "A full charge lasts <b>about 10 hours with WiFi on</b>. (In one test night it ran unplugged for about "
-              "9.3 hours on its 400 mAh battery and was still going.) With WiFi off and the screen mostly off it lasts "
-              "<b>about 14 hours</b> (one test: 13 hours 50 minutes). A shorter screen-off time and lower brightness help.",
+              "In earlier tests the 400 mAh battery ran for <b>13 hours 50 minutes</b> with WiFi off and the screen "
+              "mostly dark. With WiFi on it was still running after 9.3 hours. Runtime varies. False alerts occurred "
+              "even with light sleep off, especially late in a charge.",
               "To charge, plug a USB-C cable into Flash Bee and into a USB charger. <b>The power switch must be ON</b>: "
               "the switch sits between the battery and the charger, so with the switch off the battery is not "
               "connected and does not charge.",
               "<b>While it is plugged in, the percentage reads high</b>: the charger holds the voltage up. It reaches "
-              "100&nbsp;% before the battery is full, so leave it plugged in longer. The number is only accurate on battery.",
+              "100&nbsp;% before the battery is full, so leave it plugged in longer. On battery the number is an estimate.",
               "\"--\" in place of the percentage means no reading. On USB power that usually means the power switch "
               "is off (see Troubleshooting).",
           ]),
           CondPageBreak(2.2 * inch),
           P("Demo mode", H2),
           P("To see it work without a storm, <b>hold a finger still on the screen for 3 "
-            "seconds</b> on any page. A bar fills up, then a simulated storm starts: it comes in from far away, passes "
+            "seconds</b> on Main. A bar fills up, then a simulated storm starts: it comes in from far away, passes "
             "close, and moves off again, so you see APPROACHING and MOVING AWAY, the chart, the alert and the "
             "all-clear countdown."),
           box("How to tell the demo from real data", bullets([
@@ -659,19 +659,18 @@ def guide_story(toc):
           *bullets([
               "<b>Strikes at 10 miles or closer:</b> go inside a real building (with plumbing and wiring) or a hard-topped "
               "car. Tents, porches, sheds, dugouts and trees are not safe.",
-              "<b>The 30-30 rule:</b> when the time from flash to bang is 30 seconds or less (about 6 miles), go inside. "
-              "Then wait <b>30 minutes after the last thunder</b> before going back out.",
-              "<b>ALL CLEAR countdown:</b> every real strike at 10 miles or closer starts a 30:00 countdown on the Main "
-              "page, in red, and SHELTER shows while it runs. Each new close strike starts it again. When it reaches "
-              "zero, it shows <b>ALL CLEAR</b> in green: 30 minutes without close lightning. Still use your ears: if "
-              "you hear thunder, the 30 minutes start again.",
+              "The <link href='https://www.weather.gov/safety/lightning-safety-overview'><u>National Weather Service</u></link> "
+              "advises going inside immediately when you hear thunder. Stay sheltered for <b>at least 30 minutes "
+              "after the last lightning or thunder</b>. Start counting again with every flash or rumble.",
+              "The screen shows <b>SHELTER</b> for 30 minutes after each report with a storm distance of 10 miles "
+              "or less. <b>ALL CLEAR</b> means that timer ended. Flash Bee can miss lightning and cannot hear "
+              "thunder. Never use its timer to decide when to go back outside.",
               "<b>Indoors:</b> stay off corded phones, away from windows during close strikes, and out of the shower or bath.",
           ]),
           P("South Dakota storms", H2),
           P("The Great Plains get some of the most intense thunderstorms in the world, mostly from late spring to "
             "late summer, often in the afternoon and evening. Big storms can be seen and heard from far away on flat "
-            "ground, which makes them spectacular to watch and easy to underestimate. Watch from inside, with Flash Bee "
-            "near a window."),
+            "ground, which makes them easy to underestimate. Follow storm activity indoors, away from windows."),
           PageBreak()]
 
     # ---------- 5. Nerd corner ----------
@@ -770,8 +769,7 @@ def guide_story(toc):
               "mode at 3.3 V. In the left photo the pads are circled in green and the bridges are marked red.",
               "Solder four wires to the pads where the socket was: <b>SDA</b>, <b>SCL</b>, <b>VCC</b> and <b>GND</b>.",
               "Solder a fifth wire to the pad marked <b>IRQ</b> on the back of the board. This wire was not in gokux's "
-              "build: it lets Flash Bee tune the antenna, and it wakes the XIAO from light sleep as soon as the sensor "
-              "signals an event.",
+              "build. Flash Bee uses it to tune the antenna and check for sensor events.",
           ]),
           two_photos("pads", "wires",
                      "The pads to bridge (green circles, bridges in red). The IRQ pad is at the bottom of the back side.",
@@ -837,8 +835,8 @@ def guide_story(toc):
             "missing (so the Mac needs Homebrew), installs the ESP32 tools and the display libraries, compiles the "
             "program, uploads it and opens the serial monitor."),
           *bullets([
-              "Switch Flash Bee on, plug it into the Mac, and <b>tap the screen</b> so it is awake. (While the screen is "
-              "off its USB port can be off.)",
+              "Connect only Flash Bee. The script picks the first <b>/dev/cu.usbmodem*</b> port. Switch it on, "
+              "tap the screen to wake it and close other serial monitors.",
               "Open Terminal, go to the project folder, and run:",
           ]),
           P("bash flash.sh c3", CODE),
@@ -850,7 +848,7 @@ def guide_story(toc):
               "If the upload fails with \"device reports readiness to read but returned no data\", another program has "
               "the port open (an old serial monitor, for example). Close it and try again.",
               "If it warns about a <b>TFT_eSPI</b> library: that library clashes with Seeed_GFX. Rename or remove it.",
-              "The README's Flashing section has the Arduino IDE route instead.",
+              "For the Arduino IDE, see the Flashing section in docs/building.md.",
           ]),
           P("Step 7. The first start", H2),
           P("Watch the screen after the upload (or the next time you switch on):"),
@@ -908,7 +906,7 @@ def guide_story(toc):
               "The lever works the display's own switch, and the charger stays on with the switch off, so this case "
               "charges while off. If the picture is sideways, send <font face='Courier'>set rot 1</font> (or "
               "<font face='Courier'>set rot 3</font>) in the serial monitor.",
-              "The README's \"Solderless enclosure\" section has the full assembly order.",
+              "The section in docs/building.md called \"Solderless enclosure\" has the full assembly order.",
           ]),
           PageBreak()]
 
@@ -929,10 +927,10 @@ def guide_story(toc):
           ]),
           P("While it runs", H2),
           *bullets([
-              "About 14 times a second it polls the sensor's interrupt register, which reports <b>lightning</b>, "
-              "<b>disturber</b>, <b>noise too high</b>, or nothing.",
-              "On lightning it reads the energy and distance, flashes the screen, adds the strike to the chart, the "
-              "trend, the 15-minute count and your records, and starts the all-clear countdown if it was within 10 miles.",
+              "When the sensor signals an event on the IRQ wire, the program waits at least 2 milliseconds before "
+              "reading it. It also checks twice a second in case it missed a signal.",
+              "Each lightning report updates the chart and records. The distance estimates the near edge of the storm. "
+              "Reports of 10 miles or less restart the countdown. Rapid reports can share a screen flash.",
               "On noise alarms it raises the noise floor, at most once every 2 seconds, and lowers it again after a "
               "quiet minute. (The original code could leave the sensor nearly deaf for minutes after a burst of noise; "
               "this was one of the fixes.)",
@@ -940,8 +938,8 @@ def guide_story(toc):
               "example), it sets it up again.",
               "It watches the touchscreen: a short tap, a sideways swipe (at least 50 pixels), or a 3-second hold with "
               "the finger kept still.",
-              "It draws each frame into an off-screen buffer (a sprite), then copies it to the display in one go, "
-              "which avoids flicker.",
+              "It draws each page in memory. Between full updates it sends only the area around the moving rings "
+              "to the display.",
               "<b>Light sleep</b> (CPU paused, memory kept) is built in but switched off: on battery it made the "
               "sensor report lightning that was not there. The serial command <b>sleep on</b> turns it on until the "
               "next restart; its USB port is then off while it sleeps.",
@@ -956,11 +954,11 @@ def guide_story(toc):
                  ["Gauge drawn the right way round", "The energy gauge started at the 1:30 position; it now fills from bottom-left over the top."],
                  ["Time since last strike, dimming after 15 min", "So an old distance never looks like a new one."],
                  ["Storm trend, 15-minute count, storm chart", "To see where a storm is heading."],
-                 ["Flash-to-bang, records, all-clear countdown", "Experiments, collecting, and the 30-30 safety rule."],
+                 ["Flash-to-bang, records, all-clear countdown", "Measure thunder delays and track storm activity."],
                  ["Touch: pages, settings, demo", "The original did not use the touchscreen at all."],
                  ["Sensor profiles (AUTO, STATION, PORTABLE, STORMCHASE)", "Replace the old Indoor/Outdoor choice. Each profile sets the sensor up for where you are and how closely you are watching."],
                  ["Two-step alert: ACTIVITY and SHELTER", "So the screen tells you what to do, not just what the numbers are."],
-                 ["Screen-off timer", "Saves battery without missing a strike."],
+                 ["Screen-off timer", "Saves battery while the sensor keeps listening."],
                  ["Battery % from a lithium battery curve", "The old straight-line formula showed 0 % after 7.7 hours while the battery still had more than an hour left."],
                  ["Sensor-lost recovery, settings check, watchdog", "It recovers by itself instead of freezing."],
                  ["Miles, battery %, brightness", "Settings you can change without a computer."]],
@@ -970,7 +968,7 @@ def guide_story(toc):
           P("Flash Bee works fully without a network. <b>WiFi is off when you get it</b>, and while it is off the radio "
             "never starts, so it costs no battery. If the house runs Home Assistant, Flash Bee can join the home "
             "WiFi and report to it. This needs the Mac and a USB-C data cable, once. "
-            "The link is not encrypted, so use it on your own home network only."),
+            "Use a trusted network. The link is unencrypted and long WiFi sessions can drop messages."),
           *bullets([
               "With Flash Bee plugged in and awake, run this in the project folder:",
           ]),
@@ -981,12 +979,12 @@ def guide_story(toc):
               "server that relays Flash Bee's messages to Home Assistant) with its user and password. Press Enter to skip any question. Passwords "
               "are not shown while you type, and Flash Bee never shows them on its screen.",
               "The same settings can be typed one line at a time into the serial console (<b>wifi ssid</b>, "
-              "<b>wifi pass</b>, <b>mqtt host</b>, and so on). The README lists them all. They apply at once and are "
+              "<b>wifi pass</b>, <b>mqtt host</b>, and so on). See docs/firmware.md for the full list. They apply at once and are "
               "remembered when you switch off.",
               "In Home Assistant, a device called <b>Flash Bee</b> then appears by itself (MQTT discovery): strikes, "
               "distance, the alert state, the battery and more, plus a menu to change the profile.",
-              "With the profile on AUTO, Flash Bee then uses STATION at home. With WiFi on it does not use light sleep, "
-              "so the battery runs down faster than with WiFi off.",
+              "AUTO uses STATION while connected to WiFi. The radio uses extra power, so a charge lasts longer "
+              "with WiFi off.",
           ]),
           PageBreak()]
 
@@ -996,7 +994,7 @@ def guide_story(toc):
                  ["\"waiting...\" for hours or days", "Normal. It only shows numbers when there is lightning within about 25 miles. Try the demo to check the screen works."],
                  ["Lots of false strikes on a clear day", "You are probably near something electrically noisy. Move away from computers, chargers and LED lights, "
                   "make sure the profile is on AUTO (not STORMCHASE), then tap RESET FILTERS on the Nerd stats page. A low battery can also give a false alert."],
-                 ["Misses a storm you can hear", "Put it near a window: metal roofs and walls block the signal. STATION waits for 5 strikes in 15 minutes before it reports, "
+                 ["Misses a storm you can hear", "Stay indoors. Metal roofs and walls can weaken the signal. STATION waits for 5 strikes in 15 minutes before it reports, "
                   "and STATION and PORTABLE ignore disturbers. If you are watching the storm yourself, try STORMCHASE for a while."],
                  ["Stays deaf after a noisy spell, or says ENV TOO NOISY", "Move away from the noise, then tap RESET FILTERS on the Nerd stats page."],
                  ["SENSOR LOST", "The sensor stopped answering. Flash Bee keeps trying every 3 seconds. If it does not come back, switch off and on."],
@@ -1083,20 +1081,20 @@ def quick_story():
                     "in miles.", QBODY)]),
          *qb(["<b>OVERHEAD</b> means less than 1 mile away. <b>&gt;25</b> means too far to measure.",
               "<b>1m ago</b> is the time since the last strike. <b>STRIKES</b> counts them since you switched on.",
-              "<b>APPROACHING</b>: the storm is getting closer. <b>MOVING AWAY</b>: it is leaving. "
+              "<b>APPROACHING</b> means estimates are falling. <b>MOVING AWAY</b> means rising. "
               "<b>STEADY</b>: its distance is not changing much.",
               ]),
 
          P("3. Swipe to change pages", QH),
          P("Swipe left or right across the screen. The dots at the bottom show which page you are on.", QBODY),
          table([["1", "<b>Main</b>: the lightning right now."],
-                ["2", "<b>Storm chart</b>: every strike of the last hour."],
-                ["3", "<b>Flash-to-bang</b>: tap at the flash, tap at the thunder. It works out how far."],
-                ["4", "<b>Records</b>: all-time closest and strongest strikes, biggest storm."],
+                ["2", "<b>Storm chart</b>: distances and counts over the last hour."],
+                ["3", "<b>Flash-to-bang</b>: tap at flash and thunder. 2.0 s = 0.40 mi, 2.2 s = 0.44 mi."],
+                ["4", "<b>Records</b>: holding RESET for 3 s clears records, alert and timer."],
                 ["5", "<b>Settings</b>: profile, miles or km, brightness, when the screen goes dark."],
                 ["6", "<b>Nerd stats</b>: the sensor's numbers and the battery voltage."]],
                [0.35 * inch, CW - 0.35 * inch], header=False, cell=QCELL),
-         P("After 2 minutes it goes back to Main by itself. Real lightning also brings you back to Main.", QBODY),
+         P("You return to Main after a strike or 2 idle minutes unless you are timing thunder.", QBODY),
          PageBreak(),
 
          P("4. The alert: what to do", QH),
@@ -1104,30 +1102,29 @@ def quick_story():
          two_col([Spacer(1, 14), mini_screen("shelter", CW * 0.3, 0.55)],
                  table([["You see", "It means", "Do this"],
                         ["<b>ACTIVITY</b><br/>small, orange", "Lightning in the last 15 minutes.", "Keep watching. Be ready to go in."],
-                        ["<b>SHELTER</b><br/>big, flashing red", "Lightning 10 miles away or closer, or 5 or more strikes in 15 minutes.", "<b>Go indoors now.</b>"],
-                        ["<b>ALL CLEAR IN 29:40</b>", "A 30-minute countdown. Every close strike starts it again from 30:00.", "Stay inside until it ends."],
-                        ["<b>ALL CLEAR</b><br/>green", "30 minutes with no close lightning.", "OK to go out, if you hear no thunder."]],
+                        ["<b>SHELTER</b><br/>big, flashing red", "Within 10 miles, or 5 reports in 15 min excluding out-of-range reports.", "<b>Go indoors now.</b>"],
+                        ["<b>ALL CLEAR IN 29:40</b>", "A 30-minute countdown. Every close strike starts it again from 30:00.", "Stay inside. See Safety."],
+                        ["<b>ALL CLEAR</b><br/>green", "The timer ended. Flash Bee can miss lightning.", "Follow the safety rule below."]],
                        [1.35 * inch, 2.0 * inch, CW * 0.7 - 3.35 * inch - 8], cell=QCELL, cellb=QCELLB),
                  widths=(CW * 0.3, CW * 0.7)),
-         P("You cannot switch SHELTER off. It goes away by itself when the storm has passed.", QBODY),
+         P("Flash Bee cannot hear thunder. Never rely on the timer to decide when to go outside.", QBODY),
 
          P("5. Charging", QH),
          *qb(["Plug a USB-C cable into Flash Bee and into a USB charger.",
               "<b>The switch must be ON</b>, or it will not charge.",
               "While it is plugged in, the battery number reads too high. It shows 100 % before the battery is full, "
-              "so leave it plugged in a while longer. Unplugged, the number is right.",
-              "When the battery turns red-orange (under 15 %), charge it soon. A full battery lasts about 10 hours "
-              "with WiFi on and about 14 hours with WiFi off.",
+              "so leave it plugged in a while longer. On battery it is an estimate.",
+              "Charge when the icon turns red-orange (under 15 %). False alerts can occur as the battery runs low.",
               ]),
 
          P("6. Try the demo", QH),
-         *qb(["Hold one finger still on the screen for <b>3 seconds</b>. A bar fills up, then a fake storm starts.",
+         *qb(["Hold one finger still on Main for <b>3 seconds</b>. A bar fills up, then a fake storm starts.",
               "<b>DEMO - NOT REAL</b> and a pink ring mean the strikes are simulated.",
               "Hold 3 seconds again to stop. It also stops by itself after 10 minutes. Demo strikes never go into "
               "your records.",
               ]),
-         box("Safety", [P("Flash Bee is a hobby device, not a safety device. It can miss lightning. "
-                          "<b>If you can hear thunder, go indoors</b>, whatever the screen says.", QBODY)],
+         box("Safety", [P("<b>Hear thunder? Go indoors immediately.</b> Stay inside for at least 30 minutes "
+                          "after the last lightning or thunder, whatever the screen says.", QBODY)],
              bg=RED_BG, edge=RED, tstyle=ParagraphStyle("QBoxT", parent=BOXT, fontSize=14, leading=17)),
          P("Everything else is in the <b>Flash Bee Guide</b>: all the settings, records, storm safety, experiments "
            "to try, and how to build your own Flash Bee.", QBODY),

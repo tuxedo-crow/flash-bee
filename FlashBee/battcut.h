@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 
+#define BATT_READ_MS     10000UL       // interval between readings while running
 #define BATT_MV_MIN      1500          // outside 1500-2300 mV at the pin = no battery reading
 #define BATT_MV_MAX      2300
 #define BATT_SPREAD_MV   200           // samples spread wider than this = floating pin, no reading

@@ -111,7 +111,8 @@ void touchPoll() {
 
   if (ts.down && down) {
     lastTouchMs = now;
-    if (!ts.consumed && now - ts.downMs >= LONG_PRESS_MS
+    // The release grace period bridges pulses. It must not complete a short hold on RESET.
+    if (!ts.consumed && ts.lastLowMs - ts.downMs >= LONG_PRESS_MS
         && ts.maxTravel2 <= (int32_t)HOLD_SLOP_PX * HOLD_SLOP_PX) {
       ts.consumed = true;
       pushEvent(ts.kind == HOLD_RESET ? EV_RESET_HOLD : EV_LONG_PRESS, ts.x0, ts.y0, ts.downMs);
@@ -120,6 +121,7 @@ void touchPoll() {
 
   if (!down && ts.down) {                          // finger up: classify the press
     ts.down = false;
+    ts.seen = false;                             // an old LOW must not reappear when millis wraps
     lastTouchMs = now;
     uint32_t dur = ts.lastLowMs - ts.downMs;
     if (ts.consumed) {

@@ -109,7 +109,7 @@ bool rcoCalOk = false;
 uint8_t calTrco = 0, calSrco = 0;
 uint32_t disturbers = 0;        // since boot
 uint32_t noiseEvents = 0;       // rate-limited INT_NH reactions since boot
-uint32_t lastFlashMs = 0;
+StrikeFlash strikeFlash;
 
 // -- UI / input state ------------------------------------------------------
 Page curPage = PAGE_MAIN;
@@ -351,6 +351,7 @@ static void i2cNote(bool ok) {
   if (i2cFails < 255) i2cFails++;
   if (i2cFails >= SENSOR_LOST_FAILS && sensorOk && !sensorLost) {
     sensorLost = true;
+    uiDirty = true;
     sensorRetryMs = millis();
     LOG.println("[I2C] sensor lost");
   }
@@ -467,12 +468,6 @@ uint8_t afeValue() { return cfg.indoor ? AFE_INDOOR : AFE_OUTDOOR; }
 void applyGain() {
   if (!sensorOk) return;
   maskWrite(0x00, 0x3F, afeValue() & 0x3E);
-}
-
-void pushTick(uint32_t e) {
-  st->tickEnergy[st->tickHead] = e;
-  st->tickHead = (st->tickHead + 1) % MAX_TICKS;
-  if (st->tickCount < MAX_TICKS) st->tickCount++;
 }
 
 void applyMnl() {                       // MIN_NUM_LIGH = REG0x02 bits 5:4; bits 7:6 and 3:0 stay
@@ -617,59 +612,6 @@ bool tuneAntenna(uint8_t &bestCap, uint32_t &bestHz) {
 #endif
 
 // -- Storm statistics ------------------------------------------------------
-// One scan of a Stats history gives every count the UI, alert, MQTT and console need (HistSummary):
-//   anyN / nearN: strikes in the last ALERT_WINDOW_MS, with and without the out-of-range ones (unknown distance counts in both).
-//   rangeN: in-range strikes (known distance, not out of range) in the last STALE_MS.
-//   capped: the history is full and its oldest entry is still inside the window, so the counts may be short.
-//   trend: least-squares line through the in-range distances of the last 10 min (TREND_WINDOW_MS);
-//          needs >= 3 strikes spanning >= 2 min. The fitted change across that span decides the result.
-static HistSummary histCompute(const Stats &S, uint32_t now) {
-  HistSummary h = {0, 0, 0, false, TREND_NONE};
-  bool oldestInWindow = false;
-  int m = 0;
-  uint32_t tOld = 0, tNew = 0;
-  float sx = 0, sy = 0;
-  for (int i = 0; i < S.histCount; i++) {
-    const StrikeRec &r = S.hist[(S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX];
-    uint32_t age = now - r.t;
-    uint8_t d = srD(r);
-    if (age <= ALERT_WINDOW_MS) {
-      h.anyN++;
-      if (d != DIST_OOR) h.nearN++;
-    }
-    if (age > STALE_MS) continue;
-    if (i == 0) oldestInWindow = true;
-    if (d == DIST_OOR || d == DIST_UNKNOWN) continue;
-    h.rangeN++;
-    if (age > TREND_WINDOW_MS) continue;
-    if (m == 0) tOld = r.t;
-    tNew = r.t;
-    sx += -(float)age / 1000.0f;
-    sy += (float)d;
-    m++;
-  }
-  h.capped = (S.histCount == HIST_MAX) && oldestInWindow;
-  if (m < TREND_MIN_STRIKES || tNew - tOld < TREND_MIN_SPAN_MS) return h;
-  float mx = sx / m, my = sy / m;
-  // Slope = Sxy / Sxx.
-  float sxx = 0, sxy = 0;
-  for (int i = 0; i < S.histCount; i++) {
-    const StrikeRec &r = S.hist[(S.histHead - S.histCount + i + HIST_MAX) % HIST_MAX];
-    uint32_t age = now - r.t;
-    uint8_t d = srD(r);
-    if (age > TREND_WINDOW_MS || d == DIST_OOR || d == DIST_UNKNOWN) continue;
-    float dx = -(float)age / 1000.0f - mx;
-    sxx += dx * dx;
-    sxy += dx * ((float)d - my);
-  }
-  if (sxx <= 0) return h;
-  float change = (sxy / sxx) * ((float)(tNew - tOld) / 1000.0f);  // km across the span
-  if (change <= -TREND_DELTA_KM) h.trend = TREND_APPROACH;
-  else if (change >= TREND_DELTA_KM) h.trend = TREND_AWAY;
-  else h.trend = TREND_STEADY;
-  return h;
-}
-
 // Cached per Stats object (real, demo): recomputed when the history changed, after HIST_CACHE_MS, or when the clock
 // reads earlier than the cached time. A pass that asks several times (alert, Main, MQTT, console) scans once.
 const HistSummary& histSummary(const Stats &S, uint32_t now) {
@@ -697,76 +639,14 @@ const char* trendText(Trend t) {
   }
 }
 
-// Advance the 5-min bin ring to the bin that contains `now` (wrap-safe: differences only).
-void binsAdvance(Stats &S, uint32_t now) {
-  if (!S.binInit) {
-    memset(S.binCnt, 0, sizeof(S.binCnt));
-    S.binHead = 0;
-    S.binStartMs = now;
-    S.binInit = true;
-    return;
-  }
-  if (now - S.binStartMs >= BIN_MS * BIN_COUNT) {     // long gap: everything is old
-    memset(S.binCnt, 0, sizeof(S.binCnt));
-    S.binStartMs = now;
-    return;
-  }
-  while (now - S.binStartMs >= BIN_MS) {
-    S.binHead = (S.binHead + 1) % BIN_COUNT;
-    S.binCnt[S.binHead] = 0;
-    S.binStartMs += BIN_MS;
-  }
-}
-
-// millis() wraps after 49.7 days, which would make old strikes look recent. Every pass: drop history older
-// than the longest window (CHART_MS) and cap the age of the last strike at 2^30 ms (12 days), far over STALE_MS.
-void ageCap(Stats &S, uint32_t now) {
-  while (S.histCount > 0) {
-    int idx = (S.histHead - S.histCount + HIST_MAX) % HIST_MAX;      // oldest
-    if (now - S.hist[idx].t <= CHART_MS) break;
-    S.histCount--;
-  }
-  if (now - S.lastStrikeMs > 0x40000000UL) S.lastStrikeMs = now - 0x40000000UL;
-}
-
-// -- 30-30 all-clear -------------------------------------------------------
-void clearOnStrike(Stats &S, uint8_t d, uint32_t now, bool demo) {
-  if (d == DIST_OOR || d == DIST_UNKNOWN || d > CLEAR_KM) return;   // no usable distance: cannot start the 30-30 countdown
-  bool restart = S.clearRunning;
-  S.clearRunning = true;
-  S.clearFromMs = now;
-  S.clearDoneShow = false;
-  LOG.printf("%s[CLEAR] %s: 30:00 (strike at %u km)\n", demo ? "[DEMO] " : "",
-                restart ? "countdown restarted" : "countdown started", d);
-}
-
-void clearTick(Stats &S, uint32_t now, bool demo) {
-  if (S.clearRunning && now - S.clearFromMs >= CLEAR_MS) {
-    S.clearRunning = false;
-    S.clearDoneShow = true;
-    S.clearDoneMs = now;
-    LOG.printf("%s[CLEAR] ALL CLEAR: 30 min since the last close strike\n", demo ? "[DEMO] " : "");
-  }
-  if (S.clearDoneShow && now - S.clearDoneMs >= CLEAR_SHOW_MS) S.clearDoneShow = false;
-}
-
 // Record one strike (real or demo) and flash the screen.
 void recordStrike(uint32_t e, uint8_t d) {
   CRUMB_EVT(CE_STRIKE);
   uint32_t now = millis();
   screenWake("strike");                  // before the flash, so the flash is seen
-  st->strikeCount++;
-  st->lastEnergy = e;
-  st->lastDist = d;
-  st->lastStrikeMs = now;
-  if (e > st->maxEnergy) st->maxEnergy = e;
-  pushTick(e);
-  st->hist[st->histHead].t = now;        // out-of-range strikes are kept too (chart bins);
-  st->hist[st->histHead].ed = srPack(e, d);   // trend and dots skip them
-  st->histHead = (st->histHead + 1) % HIST_MAX;
-  if (st->histCount < HIST_MAX) st->histCount++;
-  binsAdvance(*st, now);
-  if (st->binCnt[st->binHead] < 0xFFFF) st->binCnt[st->binHead]++;
+  uiDirty = true;
+  bool restart = st->clearRunning;
+  addStrike(*st, e, d, now);
   const HistSummary &hs = histSummary(*st, now);
   int n = hs.rangeN;
   bool capped = hs.capped;
@@ -787,18 +667,20 @@ void recordStrike(uint32_t e, uint8_t d) {
   LOG.print(" "); LOG.print(n); LOG.print(capped ? "+" : ""); LOG.print(" in 15m");
   if (tr != TREND_NONE) { LOG.print(" "); LOG.print(trendText(tr)); }
   LOG.println();
-  clearOnStrike(*st, d, now, demoActive);
+  if (isCloseStrike(d))
+    LOG.printf("%s[CLEAR] %s: 30:00 (strike at %u km)\n", demoActive ? "[DEMO] " : "",
+               restart ? "countdown restarted" : "countdown started", d);
   alertUpdate(now);                      // a rise to SHELTER is logged right after the strike line
-  flashScreen();
+  strikeFlash.request(millis());
 }
 
 // A real strike (sensor or test console): ends demo, records it, updates records, jumps to Main.
 void onRealStrike(uint32_t e, uint8_t d) {
-  uiDirty = true;
+  splashUntil = 0;       // a splash preview must never cover a real strike
   if (blStrikes < 255) blStrikes++;
   if (demoActive) exitDemo("real strike");   // real data wins: record it into realStats
   recordStrike(e, d);
-  recordsOnStrike(e, d, millis());
+  recordsOnStrike(e, d, realStats.lastStrikeMs);
   mqttQueueStrike(e, d);                     // real strikes only: the demo never reaches MQTT
   if (curPage != PAGE_MAIN && f2b.state != F2B_TIMING) setPage(PAGE_MAIN, "real strike");
 }
@@ -818,6 +700,7 @@ void enterDemo() {
 
 // Demo off: back to realStats untouched. Without a sensor, Main shows NOT FOUND again.
 void exitDemo(const char* reason) {
+  uiDirty = true;
   demoActive = false;
   st = &realStats;
   LOG.printf("[DEMO] off (reason: %s)\n", reason);
@@ -846,21 +729,6 @@ void demoTick() {
   uint32_t e = 5000 + (uint32_t)(r * r * 2090000.0f);   // 20-bit range
   LOG.printf("[DEMO] strike dist=%u energy=%lu\n", d, (unsigned long)e);
   recordStrike(e, d);
-}
-
-// -- Flash on lightning ----------------------------------------------------
-void flashScreen() {
-  if (!screenOn) { lastFlashMs = millis(); return; }
-  CRUMB(CS_PUSH);
-  for (int i = 0; i < 2; i++) {
-    spr.fillSprite(0x2945);
-    spr.pushSprite(0, 0);
-    delay(35);
-    spr.fillSprite(C_BG);
-    spr.pushSprite(0, 0);
-    delay(20);
-  }
-  lastFlashMs = millis();
 }
 
 // -- Boot screen (drawn straight to the TFT, before the loop runs) -----------
@@ -1068,17 +936,16 @@ void setup() {
 // -- Sensor poll (only when sensorOk) -------------------------------------
 // INT_NH stays asserted while noisy: rate-limit raises, but keep postponing recovery/decay.
 void onNoiseHigh() {
+  // Rate-limit register changes, not warnings. The first alarm *at* 7 is already a fault.
+  if (noiseFloor >= NF_MAX && !noiseFault) {
+    noiseFault = true;
+    LOG.println("[NH] noise fault - readings not trustworthy");
+  }
   if (millis() - nfLastRaise >= NF_RAISE_INTERVAL) {
-    bool atMax = noiseFloor >= NF_MAX;               // before the raise: 6 -> 7 is not a fault yet
     LOG.println("[NH] Noise floor too high");
     noiseEvents++;
     raiseNoiseFloor();
     nfLastRaise = millis();
-    // INT_NH with the floor already at its maximum: the datasheet says the chip cannot work properly.
-    if (atMax && !noiseFault) {
-      noiseFault = true;
-      LOG.println("[NH] noise fault - readings not trustworthy");
-    }
   }
   senseLastAdj = millis();
   nfLastAdj = millis();
@@ -1208,6 +1075,7 @@ void sensorRecover() {
   initSensor(false);
   if (i2cErrTotal != errs) return;                   // still failing: stay lost, try again later
   sensorLost = false;
+  uiDirty = true;
   i2cFails = 0;
   LOG.println("[I2C] sensor back");
 }
@@ -1265,28 +1133,18 @@ const char* alertName(AlertStage a) {
   return a == ALERT_SHELTER ? "SHELTER" : a == ALERT_ACTIVITY ? "ACTIVITY" : "IDLE";
 }
 
-// SHELTER: 30-30 countdown running, or 5+ strikes in 15 min (out-of-range excluded).
-// ACTIVITY: otherwise any strike in 15 min. Only time clears it: there is no dismiss.
-AlertStage alertCompute(const Stats &S, uint32_t now, char* why, size_t whyN) {
-  const HistSummary &hs = histSummary(S, now);
-  int anyN = hs.anyN, nearN = hs.nearN;
-  AlertStage next = ALERT_IDLE;
-  if (S.clearRunning) {
-    next = ALERT_SHELTER; snprintf(why, whyN, "30-30 countdown");
-  } else if (nearN >= ALERT_SHELTER_N) {
-    next = ALERT_SHELTER; snprintf(why, whyN, "%d strikes in 15 min", nearN);
-  } else if (anyN >= 1) {
-    next = ALERT_ACTIVITY; snprintf(why, whyN, "%d strike%s in 15 min", anyN, anyN == 1 ? "" : "s");
-  } else {
-    snprintf(why, whyN, "no strikes in 15 min");
-  }
-  return next;
-}
-
 void alertUpdate(uint32_t now) {
-  char why[40];
-  AlertStage next = alertCompute(*st, now, why, sizeof(why));
+  AlertStage next = alertCompute(*st, now);
   if (next == alertStage) return;
+  // Format a reason only when logging a change.
+  char why[40];
+  if (st->clearRunning) snprintf(why, sizeof(why), "30-30 countdown");
+  else if (next == ALERT_IDLE) snprintf(why, sizeof(why), "no strikes in 15 min");
+  else {
+    const HistSummary &h = histSummary(*st, now);
+    int n = next == ALERT_SHELTER ? h.nearN : h.anyN;
+    snprintf(why, sizeof(why), "%d%s strike%s in 15 min", n, h.capped ? "+" : "", n == 1 ? "" : "s");
+  }
   LOG.printf("[ALERT] %s -> %s (%s%s)\n", alertName(alertStage), alertName(next), why, demoActive ? ", demo" : "");
   bool toShelter = next == ALERT_SHELTER;
   alertStage = next;
@@ -1298,6 +1156,7 @@ void alertUpdate(uint32_t now) {
 void loop() {
   loopStartUs = micros();
   esp_task_wdt_reset();
+  if (!blInit) blStartInterval(millis());     // include strikes and wakes on the first loop pass
   CRUMB(CS_CONSOLE);
   consolePoll();
   crumb.pass++;
@@ -1315,17 +1174,20 @@ void loop() {
   uint32_t now = millis();
   binsAdvance(realStats, now);
   ageCap(realStats, now);
-  clearTick(realStats, now, false);
+  if (stormSeen && now - stormLastMs >= STORM_GAP_MS) { stormSeen = false; stormCount = 0; }
+  if (clearTick(realStats, now)) LOG.println("[CLEAR] 30 min since the last close strike");
   if (demoActive) {
     binsAdvance(demoStats, now);
     ageCap(demoStats, now);
-    clearTick(demoStats, now, true);
+    if (clearTick(demoStats, now)) LOG.println("[DEMO] [CLEAR] 30 min since the last close strike");
   }
   CRUMB(CS_ALERT);
   alertUpdate(now);
   CRUMB(CS_SCREEN);
   screenTick(now);
   CRUMB(CS_UITICK);
+  if (resetMsgUntil && (int32_t)(now - resetMsgUntil) >= 0) resetMsgUntil = 0;
+  if (filtersMsgUntil && (int32_t)(now - filtersMsgUntil) >= 0) filtersMsgUntil = 0;
   f2bTick(now);
   navTick(now);
   CRUMB(CS_BATT);

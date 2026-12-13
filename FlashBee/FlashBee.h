@@ -3,6 +3,9 @@
 // (inserted above the first function of the merged sketch) always see the types they use.
 #pragma once
 #include <Arduino.h>
+#include "storm.h"
+#include "display_timing.h"
+#include "flash_to_bang.h"
 
 // Build stamp: flash.sh (stamp.sh) writes build_stamp.h with BUILD_GIT and BUILD_DATE. A plain Arduino IDE build
 // has no such file and falls back to "nogit" plus the compiler's local date and time.
@@ -27,7 +30,6 @@
 #define C_GREEN   0x07E0
 #define C_WHITE   0xFFFF
 #define C_GREY    0xA534
-#define RING_PERIOD_MS 2800     // one listening ring's trip from r=90 to the centre
 #define C_DEMO    0xF81F        // magenta: everything fake is drawn in this colour
 
 // -- AS3935 config -------------------------------------------------------
@@ -51,39 +53,12 @@
 #define NF_MAX 7                         // INT_NH at this floor = the environment is too noisy to trust
 #define NF_RAISE_INTERVAL      2000UL    // min time between noise-floor raises (INT_NH stays asserted)
 
-// -- Storm tracking ------------------------------------------------------
-#define STALE_MS          900000UL       // AS3935 purges its distance statistics after 15 min
-#define HIST_MAX          256            // all strikes (in-range and out-of-range), newest last
-#define TREND_MIN_STRIKES 3
-#define TREND_MIN_SPAN_MS 120000UL       // window must span at least 2 min
-#define TREND_DELTA_KM    3
-#define TREND_WINDOW_MS 600000UL  // trend uses in-range strikes from the last 10 min
-#define DIST_OOR          0x3F           // AS3935 "out of range" distance code
-#define DIST_UNKNOWN      0x00           // code 0 is not in the datasheet: a strike with no usable distance
-
-// Storm chart: 60 min of dots, strike counts in 5-min bins (bins are exact even if hist overflows)
-#define CHART_MS          3600000UL
-#define BIN_MS            300000UL
-#define BIN_COUNT         12
-
-// 30-30 rule all-clear: any strike at <= 10 mi (16 km) restarts a 30-min countdown
-#define CLEAR_KM          16
-#define CLEAR_MS          1800000UL
-#define CLEAR_SHOW_MS     60000UL        // "ALL CLEAR" stays up this long after the countdown ends
-
-// Records: a storm is a run of strikes with gaps under 30 min
-#define STORM_GAP_MS      1800000UL
 #define NVS_MIN_INTERVAL_MS 10000UL      // deferred flush: at most one NVS write burst per 10 s
 
 // -- Sensor link health ------------------------------------------------------
 #define SENSOR_LOST_FAILS  8             // consecutive failed I2C transfers before the sensor counts as lost
 #define SENSOR_RETRY_MS    3000UL        // while lost: presence check + full init this often
 #define CONFIG_CHECK_MS    60000UL       // read back the chip config this often (never a blind re-init)
-
-// -- Two-stage alert (computed from the shown Stats) ----------------------------
-#define ALERT_WINDOW_MS    STALE_MS      // strike window: the last 15 min
-#define ALERT_SHELTER_N    5             // this many strikes (out-of-range ones excluded) in the window = SHELTER
-#define ALERT_BLINK_MS     500UL         // SHELTER colour flips every 500 ms = 1 Hz
 
 // -- Screen-off timeout (cfg.scr indexes the table in storage.ino) -------------
 #define SCR_COUNT          6
@@ -126,12 +101,6 @@
 // -- Main page frame cap ---------------------------------------------------------
 #define MAIN_FRAME_MS    33UL          // Main renders about 30 fps: the rings move about 1 px per frame
 #define MAIN_FULL_MS     250UL         // full-frame push interval on Main; in between only the ring box is pushed
-// Ring box: the r<=91 square around CX,CY (the rings span r 8..90). 183 x 183 x 2 B = 67 KB = about 16 ms at 40 MHz (one window, see pushRingBox),
-// against about 23 ms for the full 240 x 240 frame. drawUI() clamps the height to the sprite (sprH).
-#define RING_BOX_X       29
-#define RING_BOX_Y       29
-#define RING_BOX_W       183
-#define RING_BOX_H       183
 
 // -- Navigation ----------------------------------------------------------
 #define PAGE_IDLE_MS     120000UL      // non-Main pages return to Main after 2 min without touch
@@ -139,23 +108,16 @@
 // -- Task watchdog: reboots the device if loop() stalls this long (nothing else can recover it) --
 #define WDT_TIMEOUT_MS   8000
 
-// -- Flash-to-bang ------------------------------------------------------
-#define F2B_TIMEOUT_MS   60000UL
-#define F2B_SENSOR_MS    60000UL       // a sensor strike this recent is shown next to the result
-#define F2B_HIST         3
-
 // -- Backlight / battery ---------------------------------------------------
 #define BL_PIN           D6            // TFT_BL, active HIGH
 #define BL_PWM_HZ        5000
 #define BL_PWM_BITS      8
 #define BATT_PIN         D0            // Round Display A0 divider (cell voltage / 2), switch must be ON
 static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
-#define BATT_READ_MS     10000UL
 #define BATT_LOG_MS      60000UL
 #define BATT_SAMPLES     16
 #define BATT_LOW_PCT     15
 #define BATT_CAL_PERMILLE 1031         // ADC reads the divider low: a full cell (charger done) read 2039 mV, so scale to ~2100 mV = 100 %
-#define FLASH_QUIET_MS   500           // no battery read this soon after a screen flash
 // Low-battery cutoff (battery.ino). The reading range, the thresholds and the decisions are in battcut.h (host-tested).
 #include "battcut.h"
 #define BATT_CUT_CHECK_S 600           // deep-sleep timer while cut off: wake, read the battery, sleep again or resume
@@ -206,59 +168,11 @@ static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
 #define HA_DISC_COUNT      12            // discovery documents
 
 // -- Types ---------------------------------------------------------------
-#define MAX_TICKS 20
-// One strike: t = millis(); ed packs the energy (bits 20:0, 0..2097151) and the distance code (bits 26:21, 0..0x3F).
-struct StrikeRec { uint32_t t; uint32_t ed; };
-static_assert(sizeof(StrikeRec) == 8, "StrikeRec must stay 8 bytes (two Stats x 256 entries)");
-static inline uint32_t srE(const StrikeRec& r) { return r.ed & 0x1FFFFF; }
-static inline uint8_t srD(const StrikeRec& r) { return (uint8_t)((r.ed >> 21) & 0x3F); }
-static inline uint32_t srPack(uint32_t e, uint8_t d) { return (e & 0x1FFFFF) | ((uint32_t)(d & 0x3F) << 21); }
-
-// One instance for real data, one for the demo.
-struct Stats {
-  int strikeCount;
-  uint32_t maxEnergy;
-  uint32_t lastEnergy;
-  uint8_t lastDist;
-  uint32_t lastStrikeMs;
-  uint32_t tickEnergy[MAX_TICKS];      // ticker ring
-  int tickHead;
-  int tickCount;
-  StrikeRec hist[HIST_MAX];            // every strike; d == DIST_OOR for out-of-range
-  int histHead;
-  int histCount;
-  uint16_t binCnt[BIN_COUNT];          // strikes per 5-min bin (ring), binHead = current bin
-  int binHead;
-  uint32_t binStartMs;                 // start of the current bin
-  bool binInit;
-  bool clearRunning;                   // 30-min all-clear countdown
-  uint32_t clearFromMs;                // last close strike
-  bool clearDoneShow;                  // "ALL CLEAR" banner
-  uint32_t clearDoneMs;
-  uint32_t demoNextStrike;             // demo random-walk state
-  int demoKm;                          // random-walk position
-  int demoDir;                         // -1 approaching, +1 moving away
-};
 // Where the AS3935 sits: Wire on D4/D5, or the Round Display's microSD slot (D2 = SDA, D9 = SCL).
 enum SensorBus : uint8_t { BUS_NONE, BUS_WIRE, BUS_SD };
 #define SD_SDA_PIN D2      // card pin 2 (CD/DAT3), 4.7k pull-up on the display
 #define SD_SCL_PIN D9      // card pin 7 (DAT0), 4.7k pull-up; also TFT_MISO and a C3 strapping pin
 #define SOFTI2C_HALF_US 5  // half bit period, about 100 kHz
-
-enum AlertStage : uint8_t { ALERT_IDLE, ALERT_ACTIVITY, ALERT_SHELTER };
-
-enum Trend { TREND_NONE, TREND_APPROACH, TREND_AWAY, TREND_STEADY };
-
-// Everything the UI, alert, MQTT and console need from one Stats history, computed in one scan (histSummary).
-struct HistSummary {
-  int anyN;        // strikes of any kind in the last ALERT_WINDOW_MS (unknown distance counts)
-  int nearN;       // the same without the out-of-range ones
-  int rangeN;      // in-range strikes with a known distance in the last STALE_MS
-  bool capped;     // the history is full and its oldest entry is still inside the window: counts may be short
-  Trend trend;     // least-squares trend over the last TREND_WINDOW_MS
-};
-#define HIST_CACHE_MS 250UL             // a cached HistSummary is recomputed after this long
-struct HistCache { HistSummary h; uint32_t at; int head, count, strikes; bool valid; };
 
 // Crash breadcrumb (RTC_NOINIT, survives watchdog/panic resets). Stage = where the loop is, evt = last notable event.
 #define CRUMB_MAGIC 0xF1A5BEE1UL

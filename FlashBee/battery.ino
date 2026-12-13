@@ -38,7 +38,7 @@ static bool battSample(uint32_t& raw, uint32_t& avg, uint32_t& spread) {
 
 void battTick(uint32_t now) {
   if (battEverRead && now - battLastRead < BATT_READ_MS) return;
-  if (now - lastFlashMs < FLASH_QUIET_MS) return;        // not right after a screen flash
+  if (!strikeFlash.quiet(now)) return;
   battLastRead = now;
   battEverRead = true;
 
@@ -76,7 +76,10 @@ static void battCutHoldPins() {
   pinMode(TFT_CS, OUTPUT);   digitalWrite(TFT_CS, HIGH);
   gpio_hold_en((gpio_num_t)BL_PIN);
   gpio_hold_en((gpio_num_t)TFT_CS);
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
+  // C3 needs the global hold as well. C6 retains individual pads through deep sleep.
   gpio_deep_sleep_hold_en();
+#endif
 }
 
 void battCutoff() {
@@ -114,7 +117,9 @@ void battResumeCheck() {
   cutoffMagic = 0;                                            // charged, or no cell seen (cell taken off, KE off): boot normally
   gpio_hold_dis((gpio_num_t)BL_PIN);
   gpio_hold_dis((gpio_num_t)TFT_CS);
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
   gpio_deep_sleep_hold_dis();
+#endif
 }
 
 void battCutStatus() {

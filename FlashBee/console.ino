@@ -133,7 +133,7 @@ static void conStatus() {
 static void conShot() {
   static char row[240 * 4 + 1];
   CRUMB(CS_SHOT);
-  drawUIFrame();                                   // same renderer as the loop, without the push
+  drawUIFrame(millis());                                   // same renderer as the loop, without the push
   Serial.setTxTimeoutMs(200);
   Serial.println("[SHOT] begin 240 240");
   for (int y = 0; y < 240; y++) {
@@ -304,7 +304,9 @@ static void conExecInner(char* line) {
   }
   else if (IS("hold")) {
     if (n != 3 || !parseInt(tok[1], 0, 239, a) || !parseInt(tok[2], 0, 239, b)) { conErr("hold <x 0-239> <y 0-239>"); return; }
-    conGesture(holdKindAt(a, b) == HOLD_RESET ? EV_RESET_HOLD : EV_LONG_PRESS, a, b);   // same rule as touchPoll
+    bool reset = holdKindAt(a, b) == HOLD_RESET;
+    if (reset && conFromMqtt) { conErrMqtt(); return; }  // same restriction as resetrec
+    conGesture(reset ? EV_RESET_HOLD : EV_LONG_PRESS, a, b);
     conOk("hold");
   }
   else if (IS("demo")) {
@@ -399,7 +401,8 @@ void consolePoll() {
     if (ch == '\r') continue;
     if (ch == '\n') {
       if (conOverflow) conErr("line too long");
-      else if (conLen > 0) { conBuf[conLen] = '\0'; conExec(conBuf); memset(conBuf, 0, sizeof(conBuf)); }
+      else if (conLen > 0) { conBuf[conLen] = '\0'; conExec(conBuf); }
+      memset(conBuf, 0, sizeof(conBuf));  // an overlong line may also have contained a password
       conLen = 0;
       conOverflow = false;
       continue;

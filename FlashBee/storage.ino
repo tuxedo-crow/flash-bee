@@ -75,24 +75,33 @@ void persistWrite(const char* why) {
   CRUMB(CS_PERSIST);
   CRUMB_EVT(CE_NVS);
   nvsLastWrite = millis();
-  if (!prefsOk) { savedCfg = cfg; savedRec = rec; return; }
-  if (cfg.miles != savedCfg.miles)   prefs.putUChar("miles", cfg.miles);
-  if (cfg.bright != savedCfg.bright) prefs.putUChar("bright", cfg.bright);
-  if (cfg.rot != savedCfg.rot)       prefs.putUChar("rot", cfg.rot);
-  if (cfg.scr != savedCfg.scr)       prefs.putUChar("scr", cfg.scr);
-  if (rec.closestKm != savedRec.closestKm) prefs.putUChar("rClose", rec.closestKm);
-  if (rec.maxEnergy != savedRec.maxEnergy) prefs.putULong("rEnergy", rec.maxEnergy);
-  if (rec.stormMax != savedRec.stormMax)   prefs.putULong("rStormMax", rec.stormMax);
-  if (rec.total != savedRec.total)         prefs.putULong("rTotal", rec.total);
-  if (rec.storms != savedRec.storms)       prefs.putULong("rStorms", rec.storms);
-  savedCfg = cfg;
-  savedRec = rec;
-  if (c) LOG.printf("[SET] saved (%s)\n", why);
-  if (r) LOG.printf("[REC] saved (%s)\n", why);
+  if (!prefsOk) return;
+  // Remember only successful writes. A failed key stays dirty for the next deferred flush.
+  auto saveByte = [](const char* key, uint8_t value, uint8_t &saved) {
+    if (value != saved && prefs.putUChar(key, value) == sizeof(value)) saved = value;
+  };
+  auto saveCount = [](const char* key, uint32_t value, uint32_t &saved) {
+    if (value != saved && prefs.putULong(key, value) == sizeof(value)) saved = value;
+  };
+  if (c) {
+    saveByte("miles", cfg.miles, savedCfg.miles);
+    saveByte("bright", cfg.bright, savedCfg.bright);
+    saveByte("rot", cfg.rot, savedCfg.rot);
+    saveByte("scr", cfg.scr, savedCfg.scr);
+    LOG.printf("[SET] %s (%s)\n", cfgDirty() ? "save failed" : "saved", why);
+  }
+  if (r) {
+    saveByte("rClose", rec.closestKm, savedRec.closestKm);
+    saveCount("rEnergy", rec.maxEnergy, savedRec.maxEnergy);
+    saveCount("rStormMax", rec.stormMax, savedRec.stormMax);
+    saveCount("rTotal", rec.total, savedRec.total);
+    saveCount("rStorms", rec.storms, savedRec.storms);
+    LOG.printf("[REC] %s (%s)\n", recDirty() ? "save failed" : "saved", why);
+  }
 }
 
 void persistTick(uint32_t now) {
-  if (now - nvsLastWrite < NVS_MIN_INTERVAL_MS) return;
+  if (!prefsOk || now - nvsLastWrite < NVS_MIN_INTERVAL_MS) return;
   persistWrite("deferred");
 }
 
@@ -177,10 +186,15 @@ void screenWake(const char* why) {
   LOG.printf("[SCREEN] on (%s)\n", why);
 }
 
-// Not while SHELTER, a finger is down, or flash-to-bang is timing (the next tap would only wake the screen).
+// The ordinary screen timeout has usually elapsed by the time a 30-minute countdown ends.
+bool showClearBanner() {
+  return st->clearDoneShow && alertStage == ALERT_IDLE && curPage == PAGE_MAIN &&
+         (demoActive || (sensorOk && !sensorLost && !noiseFault && rcoCalOk && !sensorMuted));
+}
+
 void screenTick(uint32_t now) {
   if (!screenOn || SCR_MS[cfg.scr] == 0) return;
-  if (alertStage == ALERT_SHELTER || ts.down || f2b.state == F2B_TIMING) return;
+  if (alertStage == ALERT_SHELTER || showClearBanner() || ts.down || f2b.state == F2B_TIMING) return;
   uint32_t idle = min(now - lastTouchMs, now - lastActMs);
   if (idle >= SCR_MS[cfg.scr]) screenOff();
 }

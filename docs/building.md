@@ -18,9 +18,17 @@ Without reportlab installed, prefix each with `uv run --with reportlab --with pi
 
 ## Flashing
 
-`bash flash.sh [c3|c6]` does the steps below from the command line. It skips the ESP32 core update when the core is already installed; `bash flash.sh --update [c3|c6]` (or `FLASHBEE_UPDATE=1`) forces it.
+The standard build targets a XIAO ESP32-C3 with the sensor on D4/D5 and its IRQ wire on D2. The C6 has compile coverage only. For a microSD adapter, first follow [Solderless wiring](#solderless-wiring-microsd-slot).
 
-1. Arduino IDE, Boards Manager: install **esp32 by Espressif**. Use 3.x if you might use the C6.
+On macOS with Homebrew, connect the board with a USB data cable and close other serial monitors. **Disconnect other USB modem devices** because the script selects the first `/dev/cu.usbmodem*` it finds. Run `bash flash.sh c3` from the project folder. Check the build and sensor status at 115200 baud with `status`. Exit the monitor with Ctrl-C.
+
+For an existing unit, use a normal sketch upload with flash erasure disabled. Writing a merged image at address `0x0` can overwrite NVS, including WiFi settings, antenna tuning, strike records and battery history.
+
+The script installs missing tools and libraries. It skips the ESP32 core update when the core is already installed; `bash flash.sh --update [c3|c6]` (or `FLASHBEE_UPDATE=1`) forces it.
+
+To use the Arduino IDE instead, follow these steps.
+
+1. In Boards Manager, install **esp32 by Espressif**. Use 3.x if you might use the C6.
 2. Install libraries via Sketch > Include Library > Add .ZIP Library:
    - https://github.com/Seeed-Studio/Seeed_Arduino_RoundDisplay
    - https://github.com/Seeed-Studio/Seeed_GFX
@@ -34,13 +42,15 @@ Without reportlab installed, prefix each with `uv run --with reportlab --with pi
 ## Hardware notes
 
 - AS3935 Grove board: remove the JST socket and bridge 0-3V, REG, CS, SI1 (I2C mode, 3.3 V). I2C address 3.
-- Wiring: D4 to SDA, D5 to SCL, 3V3 to VCC, GND to GND.
+- Connect D4 to SDA, D5 to SCL, 3V3 to VCC and GND to GND. Connect D2 to IRQ for antenna tuning and interrupt detection. If the IRQ wire is absent, set `USE_IRQ_TUNING` to `0` in `FlashBee/FlashBee.h` before compiling.
 - Battery: on the Round Display's JST 1.25 socket. Only + goes through the slide switch. The switch is in series, so the device must be on to charge.
 - The display charges at about 485 mA. Use a cell of at least 500 mAh, or confirm a 400 mAh cell allows a 0.5 A charge.
 - Battery reading: the Round Display's KE switch (a 2-toggle DIP between the microSD slot and the XIAO header; set both toggles ON) must be ON. ON connects the battery divider to A0/D0 and the backlight control to D6; the digital side frees both pins. It connects a divider (cell voltage / 2) to D0. The percentage comes from a Li-ion discharge table (`battPctFromMv` in `battery.ino`): 100 % at 2100 mV at D0 (4.20 V), 15 % at 1850 mV (3.70 V), 0 % at 1650 mV (3.30 V), linear between the points, after the reading is scaled by `BATT_CAL_PERMILLE` (1031: this C3 read a full cell as 2039 mV). The table is a generic single-cell curve, not measured on this pack. Below 1500 mV or above 2300 mV, or with noisy samples, the screen shows "--".
-- Test with a piezo lighter spark near the sensor.
+- For a screen check, hold a finger still on Main for three seconds. Hold again to stop the demo. Run `status` to check the sensor, calibration and tuning separately.
 
 ### Solderless wiring (microSD slot)
+
+**Leave IRQ disconnected and set `USE_IRQ_TUNING` to `0` in `FlashBee/FlashBee.h` before compiling.** The default build reserves D2 for IRQ and skips the slot probe.
 
 - Instead of soldering to D4/D5, plug a microSD "sniffer" adapter into the Round Display's microSD slot and wire the sensor to it. The firmware never uses the SD card.
 - CS/DAT3 (card pin 2, XIAO D2) to SDA. DO/DAT0 (card pin 7, XIAO D9) to SCL. VCC to VCC. GND to GND. The display already has 4.7k pull-ups on both lines.

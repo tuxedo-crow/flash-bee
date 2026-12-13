@@ -28,6 +28,7 @@ const char* sleepBlocker(uint32_t now) {
 #else
   if (!sleepEnabled) return "off";
   if (!sensorOk || sensorBus != BUS_WIRE) return "no sensor";
+  if (!irqWired) return "no IRQ wire";
   if (sensorLost) return "sensor lost";
   if (screenOn) return "screen on";
   if (otaActive || netWanted() || wifiRadioOn) return "wifi";
@@ -45,8 +46,8 @@ const char* sleepBlocker(uint32_t now) {
 
 static const char* const SC_NAME[SC_MODES] = { "plain", "allon" };
 
-// The normal light sleep keeps these power domains ON: with them on, the AS3935 reports no false INT_L on battery
-// (plain sleep: 28.3/h). Each entry is there only if the IDF header declares the domain for the C3.
+// Keeping these domains on reduced false INT_L in a short test. They recurred during full discharges,
+// so light sleep is opt-in. Each entry needs the corresponding IDF domain on this target.
 static const PdEntry PD_KEEP[] = {
   { ESP_PD_DOMAIN_XTAL, "XTAL" },
 #if SOC_PM_SUPPORT_RC_FAST_PD
@@ -214,9 +215,15 @@ void restOrSleep() {
   if (sleepBlocker(now)) {
     CRUMB(CS_REST);
     uint32_t restMs = 50;
-    if (screenOn && uiAnimating()) {             // rest only until the next animated frame is due (Main, flash-to-bang timer)
+    if (screenOn && (strikeFlash.active() || uiAnimating())) {  // wake for the next panel update
       int32_t left = (int32_t)(uiNextFrameMs - now);
       restMs = left < 1 ? 1 : (left > 50 ? 50 : (uint32_t)left);
+    }
+    // A pending edge needs only the remainder of the sensor's 2 ms wait, not another frame.
+    if (irqHighSeen && !sensorLost && irqModeActive()) {
+      uint32_t elapsedUs = micros() - irqHighUs;
+      if (elapsedUs >= AS3935_IRQ_WAIT_US) return;
+      restMs = min(restMs, (uint32_t)((AS3935_IRQ_WAIT_US - elapsedUs + 999) / 1000));
     }
     waitSampling(restMs);
     return;

@@ -259,8 +259,7 @@ static size_t buildState(char* out, size_t n) {
   else              { snprintf(batp, sizeof(batp), "null"); snprintf(batm, sizeof(batm), "null"); }
   if (wifiState == WIFI_ST_UP) snprintf(rssi, sizeof(rssi), "%d", WiFi.RSSI());
   else                         snprintf(rssi, sizeof(rssi), "null");
-  char why[8];
-  AlertStage al = alertCompute(S, now, why, sizeof(why));
+  AlertStage al = alertCompute(S, now);
   const char* alName = al == ALERT_SHELTER ? "shelter" : al == ALERT_ACTIVITY ? "activity" : "idle";
   const char* sensor = !sensorOk ? "not_found" : sensorLost ? "lost" : "ok";
   return snprintf(out, n,
@@ -371,7 +370,6 @@ static void netTaskFn(void*) {
   mqtt.setCallback(mqttCallback);
   mqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
   mqtt.setKeepAlive(30);
-  mqtt.setBufferSize(MQTT_BUF_SIZE);
   for (;;) {
     // Pacing: offline = slow poll. Connected = sleep until the loop queues a message (peek only: the receive loop
     // below takes it) or NET_IDLE_MS passes, which is often enough for mqtt.loop(), the keepalive and commands.
@@ -490,11 +488,22 @@ static void netTaskFn(void*) {
 
 void netTaskEnsure() {
   if (netTaskH) return;
-  netOutQ = xQueueCreate(NET_OUTQ_N, sizeof(NetMsg));
-  netLogQ = xQueueCreate(4, LOG_LINE_MAX);
-  if (!netOutQ || !netLogQ || xTaskCreate(netTaskFn, "net", NET_TASK_STACK, NULL, 1, &netTaskH) != pdPASS) {
+  // Startup can fail precisely when RAM is scarce. Reuse successful allocations on retry instead
+  // of leaking another pair of queues on every loop pass. No task can use these until creation.
+  static uint32_t lastFailure = 0;
+  if (lastFailure && millis() - lastFailure < MQTT_BACKOFF_MIN) return;
+  if (!netMtx) {
+    netMtx = xSemaphoreCreateMutex();
+    mqttSnapshot();
+  }
+  if (!netCmdQ) netCmdQ = xQueueCreate(MQTT_CMD_Q, CON_LINE_MAX + 1);
+  if (!netOutQ) netOutQ = xQueueCreate(NET_OUTQ_N, sizeof(NetMsg));
+  if (!netLogQ) netLogQ = xQueueCreate(4, LOG_LINE_MAX);
+  if (!netMtx || !netCmdQ || !netOutQ || !netLogQ || !mqtt.setBufferSize(MQTT_BUF_SIZE)
+      || xTaskCreate(netTaskFn, "net", NET_TASK_STACK, NULL, 1, &netTaskH) != pdPASS) {
     LOG.println("[MQTT] cannot start the net task (out of memory)");
     netTaskH = nullptr;
+    lastFailure = millis();
   }
 }
 
@@ -538,8 +547,7 @@ static void mqttFeed(uint32_t now) {
     }
     if (++discIdx >= HA_DISC_COUNT) { discIdx = -1; if (!discRemove) LOG.println("[MQTT] discovery queued"); discRemove = false; }
   }
-  char why[8];
-  AlertStage al = alertCompute(realStats, now, why, sizeof(why));
+  AlertStage al = alertCompute(realStats, now);
   uint8_t sensor = !sensorOk ? 2 : sensorLost ? 1 : 0;
   if (al != mqttLastAlert || profEff != mqttLastProf || profMode != mqttLastMode || sensor != mqttLastSensor
       || noiseFault != mqttLastFault) mqttStateDirty = true;
@@ -570,11 +578,14 @@ static void mqttTick(uint32_t now) {
   while (netLogQ && xQueueReceive(netLogQ, line, 0) == pdTRUE) LOG.println(line);
   static uint32_t stoppedFor = 0;
   uint32_t busy = netBusySince;
-  if (busy && now - busy > MQTT_STALL_MS && stoppedFor != busy) {   // the task is stuck in a socket call: close it under its feet
-    stoppedFor = busy;
+  // A call may have started after loop() sampled 'now'. Read the clock AFTER the task timestamp.
+  if (busy && stoppedFor != busy && (int32_t)(millis() - busy) > (int32_t)MQTT_STALL_MS) {
     int fd = netSockFd;
-    if (fd >= 0) shutdown(fd, SHUT_RDWR);             // the blocked send/select in the task returns an error; the task closes and backs off
-    LOG.println("[MQTT] net task blocked > 10 s: socket shut down by the stall guard");
+    if (netBusySince == busy) {
+      stoppedFor = busy;
+      if (fd >= 0) shutdown(fd, SHUT_RDWR);
+      LOG.println("[MQTT] net task blocked > 10 s: stall guard fired");
+    }
   }
   mqttFeed(now);
 }

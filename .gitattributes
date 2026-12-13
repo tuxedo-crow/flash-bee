@@ -1,0 +1,2 @@
+# ReportLab PDFs can look like text to Git. Their cross-reference offsets require byte-for-byte storage.
+*.pdf binary

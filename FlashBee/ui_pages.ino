@@ -84,9 +84,11 @@ void drawChart() {
   }
   if (shown == 0) {
     spr.setTextDatum(MC_DATUM);
-    spr.setTextColor(C_GREY);
-    spr.drawString("no strikes in range", CX + 14, 80);
-    spr.drawString("in the last hour", CX + 14, 92);
+    int mid = (CH_X0 + CH_X1) / 2;
+    spr.fillRect(mid - 61, 73, 122, 26, C_BG);  // keep the grid out of the caption
+    spr.setTextColor(C_GREY, C_BG);
+    spr.drawString("no strikes in range", mid, 80);
+    spr.drawString("in the last hour", mid, 92);
   }
 
   // Bars: bin k back from the current one starts at binStartMs - k*5min
@@ -134,6 +136,7 @@ void f2bTap(uint32_t tapMs) {
       LOG.println("[F2B] flash - timing");
       break;
     case F2B_TIMING: {
+      if (tapMs - f2b.startMs >= F2B_TIMEOUT_MS) { f2bTick(tapMs); return; }
       float sec = (tapMs - f2b.startMs) / 1000.0f;
       f2b.sec = sec;
       f2b.state = F2B_RESULT;
@@ -144,7 +147,10 @@ void f2bTap(uint32_t tapMs) {
       f2b.sensorHad = S.strikeCount > 0 && tapMs - S.lastStrikeMs <= F2B_SENSOR_MS;
       f2b.sensorDemo = demoActive;
       f2b.sensorD = S.lastDist;
-      LOG.printf("[F2B] thunder after %.1f s = %.1f mi / %.1f km", sec, sec / 5.0f, sec / 3.0f);
+      char mi[8], km[8];
+      fmtF2BDist(mi, sizeof(mi), sec, true);
+      fmtF2BDist(km, sizeof(km), sec, false);
+      LOG.printf("[F2B] thunder after %.1f s = %s mi / %s km", sec, mi, km);
       if (f2b.sensorHad && f2b.sensorD == DIST_UNKNOWN) LOG.printf(" (%s: distance unknown)", demoActive ? "demo" : "sensor");
       else if (f2b.sensorHad) LOG.printf(" (%s said %u km)", demoActive ? "demo" : "sensor", f2b.sensorD);
       LOG.println();
@@ -159,13 +165,14 @@ void f2bTap(uint32_t tapMs) {
 
 void f2bTick(uint32_t now) {
   if (f2b.state == F2B_TIMING && now - f2b.startMs >= F2B_TIMEOUT_MS) {
+    // Taps are timestamped on contact, then classified after release. Give an on-time tap
+    // its normal classification window even when it straddles the 60 s deadline.
+    if (curPage == PAGE_F2B && ts.down && ts.downMs - f2b.startMs < F2B_TIMEOUT_MS &&
+        now - ts.downMs <= TAP_MAX_MS + TOUCH_GAP_MS) return;
     f2b.state = F2B_TOOFAR;
+    uiDirty = true;
     LOG.println("[F2B] no thunder within 60 s - too far to hear");
   }
-}
-
-void fmtF2BDist(char *buf, size_t n, float sec) {
-  snprintf(buf, n, "%.1f %s", cfg.miles ? sec / 5.0f : sec / 3.0f, distUnit());
 }
 
 void drawF2B() {
@@ -183,7 +190,7 @@ void drawF2B() {
     spr.drawString("THE FLASH", CX, F2B_CY + 12);
     spr.setTextSize(1);
     spr.setTextColor(C_GREY, C_BG);
-    spr.drawString("see lightning? tap!", CX, F2B_CY + 38);
+    spr.drawString("tap anywhere", CX, F2B_CY + 38);
   } else if (f2b.state == F2B_TIMING) {
     spr.fillCircle(CX, F2B_CY, F2B_R, C_GOLD);
     float s = (now - f2b.startMs) / 1000.0f;
@@ -203,7 +210,7 @@ void drawF2B() {
     spr.setTextColor(C_GREY, C_BG);
     spr.setTextSize(2);
     spr.drawString(b, CX, 56);
-    snprintf(b, sizeof(b), "%.1f", cfg.miles ? f2b.sec / 5.0f : f2b.sec / 3.0f);
+    fmtF2BDist(b, sizeof(b), f2b.sec, cfg.miles);
     spr.setTextColor(C_GOLD, C_BG);
     spr.setTextSize(5);
     spr.drawString(b, CX, 96);
@@ -229,16 +236,16 @@ void drawF2B() {
     spr.setTextSize(1);
     spr.setTextColor(C_GREY, C_BG);
     spr.drawString("no thunder in 60 s", CX, F2B_CY + 20);
-    spr.drawString("tap to start again", CX, F2B_CY + 34);
+    spr.drawString("tap to retry", CX, F2B_CY + 34);
   }
 
   // Last 3 results, newest first: y 184, 194, 204 (visible x 43..197 at y=212)
   if (f2b.histN > 0) {
     spr.setTextSize(1);
     for (int i = 0; i < f2b.histN; i++) {
-      char d[16], line[32];
-      fmtF2BDist(d, sizeof(d), f2b.hist[i]);
-      snprintf(line, sizeof(line), "%.1f s = %s", f2b.hist[i], d);
+      char d[8], line[32];
+      fmtF2BDist(d, sizeof(d), f2b.hist[i], cfg.miles);
+      snprintf(line, sizeof(line), "%.1f s = %s %s", f2b.hist[i], d, distUnit());
       spr.setTextColor(i == 0 ? C_GREY : C_DIM, C_BG);
       spr.drawString(line, CX, 186 + i * 10);
     }
@@ -252,7 +259,7 @@ void drawRecordRow(int y, const char *label, const char *value) {
   spr.setTextDatum(MR_DATUM);
   spr.setTextColor(C_GREY, C_BG);
   spr.drawString(label, 114, y);
-  spr.setTextSize(2);
+  spr.setTextSize(strlen(value) > 8 ? 1 : 2);  // long lifetime counters still fit the round edge
   spr.setTextDatum(ML_DATUM);
   spr.setTextColor(C_GOLD, C_BG);
   spr.drawString(value, 122, y);
@@ -280,16 +287,19 @@ void drawRecords() {
 
   drawBtnFrame(BTN_RECRESET, C_REDORG);
   spr.setTextDatum(MC_DATUM);
-  spr.setTextSize(2);
-  spr.setTextColor(C_REDORG, C_BG);
-  spr.drawString("RESET", CX, BTN_RECRESET.y + 15);
   spr.setTextSize(1);
   spr.setTextColor(C_GREY, C_BG);
-  spr.drawString("RECORDS + ALERT (HOLD 3 S)", CX, BTN_RECRESET.y + 34);
+  spr.drawString("HOLD 3 S", CX, BTN_RECRESET.y + 8);
+  spr.setTextSize(2);
+  spr.setTextColor(C_REDORG, C_BG);
+  spr.drawString("RESET", CX, BTN_RECRESET.y + 22);
+  spr.setTextSize(1);
+  spr.setTextColor(C_GREY, C_BG);
+  spr.drawString("RECORDS + ALERT", CX, BTN_RECRESET.y + 36);
   spr.setTextColor(demoActive ? C_DEMO : C_DIM, C_BG);
-  spr.drawString(demoActive ? "demo strikes don't count" : "real strikes, ever", CX, 207);
+  spr.drawString(demoActive ? "demo strikes excluded" : "real strikes, ever", CX, 207);
 
-  if ((int32_t)(resetMsgUntil - millis()) > 0) {  // confirmation after the hold
+  if (resetMsgUntil) {  // confirmation after the hold
     spr.fillRoundRect(34, 152, 172, 48, 6, C_BG);   // covers the button and its note
     spr.drawRoundRect(34, 152, 172, 48, 6, C_GREEN);
     spr.setTextSize(1);
@@ -362,6 +372,7 @@ void setScr(uint8_t i) {
 // Screen rotation 0..3 (tft.setRotation). Clears the panel; the loop redraws the current page next frame.
 // Only the test console (set rot) calls this: the Settings page has no room for another button.
 void setRot(uint8_t r) {
+  uiDirty = true;
   cfg.rot = r & 3;
   tft.setRotation(cfg.rot);
   tft.fillScreen(C_BG);
@@ -454,18 +465,17 @@ void drawSettings() {
 }
 
 // ============================ Nerd stats ============================
-// Two columns: label right-aligned at x=114, value left-aligned at x=122, rows from y 41 in steps of 10,
-// then the RESET FILTERS button (44 px tall, y 166..210; its corners are 105-115 px from the centre).
+// At x=100 the counter rows have room for 21 characters before the curved border.
 static const Btn BTN_FILTERS = { 50, 168, 140, 44 };
 
 void drawNerdRow(int y, const char *label, const char *value, uint16_t col) {
   spr.setTextSize(1);
   spr.setTextDatum(MR_DATUM);
   spr.setTextColor(C_GREY, C_BG);
-  spr.drawString(label, 114, y);
+  spr.drawString(label, 92, y);
   spr.setTextDatum(ML_DATUM);
   spr.setTextColor(col, C_BG);
-  spr.drawString(value, 122, y);
+  spr.drawString(value, 100, y);
 }
 
 void nerdTap(int x, int y) {
@@ -495,7 +505,7 @@ void drawNerd() {
   snprintf(b, sizeof(b), "%s%s", alertName(alertStage), demoActive ? " (demo)" : "");
   drawNerdRow(y, "ALERT", b, demoActive ? C_DEMO : alertStage == ALERT_SHELTER ? 0xF800
                                            : alertStage == ALERT_ACTIVITY ? C_ORANGE : C_WHITE); y += dy;
-  snprintf(b, sizeof(b), "%lu / %lu", (unsigned long)disturbers, (unsigned long)noiseEvents);
+  snprintf(b, sizeof(b), "%lu/%lu", (unsigned long)disturbers, (unsigned long)noiseEvents);
   drawNerdRow(y, "DIST/NOISE", b, C_WHITE); y += dy;
   char ant[12];
   if (lcoHz) snprintf(ant, sizeof(ant), "%.1fk", lcoHz / 1000.0);
@@ -513,13 +523,18 @@ void drawNerd() {
   else              snprintf(b, sizeof(b), "-- (KE off?)");
   drawNerdRow(y, "BATTERY", b, (battPct >= 0 && battPct < BATT_LOW_PCT) ? C_REDORG : C_WHITE); y += dy;
   snprintf(b, sizeof(b), "%d boot / %lu storm", realStats.strikeCount, (unsigned long)stormCount);
-  drawNerdRow(y, "STRIKES", b, C_WHITE); y += dy;
-  if (crashCount > 0) snprintf(b, sizeof(b), "%lu / %lu %s", (unsigned long)bootCount, (unsigned long)crashCount, resetName(lastCrash));
-  else                snprintf(b, sizeof(b), "%lu / %lu", (unsigned long)bootCount, (unsigned long)crashCount);
+  bool compact = strlen(b) > 22;  // this row is just below the widest part of the display
+  if (compact) snprintf(b, sizeof(b), "%d/%lu", realStats.strikeCount, (unsigned long)stormCount);
+  drawNerdRow(y, compact ? "BOOT/STORM" : "STRIKES", b, C_WHITE); y += dy;
+  snprintf(b, sizeof(b), "%lu/%lu", (unsigned long)bootCount, (unsigned long)crashCount);
+  if (crashCount && strlen(b) + 1 + strlen(resetName(lastCrash)) <= 21) {
+    strlcat(b, " ", sizeof(b));
+    strlcat(b, resetName(lastCrash), sizeof(b));
+  }
   drawNerdRow(y, "BOOTS/CRASH", b, crashCount > 0 ? C_REDORG : C_WHITE); y += dy;
   netNerdRows(y, dy);
 
-  bool done = (int32_t)(filtersMsgUntil - millis()) > 0;
+  bool done = filtersMsgUntil != 0;
   drawBtnFrame(BTN_FILTERS, done ? C_GREEN : C_ORANGE);
   spr.setTextDatum(MC_DATUM);
   spr.setTextSize(2);
