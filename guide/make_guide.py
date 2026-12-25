@@ -690,11 +690,12 @@ def guide_story(toc):
             "after each quiet minute. To count <b>disturbers</b> too, switch the profile to STORMCHASE for the test "
             "(and back to AUTO afterwards, or switch off and on): the DIST/NOISE row then counts both. Why would the "
             "everyday profiles ignore disturbers?"),
-          P("4. Spark test", H2),
-          P("A piezo grill or candle lighter makes a small spark when you click it. Click one a few inches from Flash Bee "
-            "(not touching it, and never light a flame near it). The spark is a short, fast current pulse, so it "
-            "radiates a radio burst, as lightning does on a vastly larger scale. Does Flash Bee report a strike, a "
-            "disturber, or nothing? Try different distances. "
+          P("4. Spark test (optional)", H2),
+          P("A piezo grill or candle lighter makes a small spark when you click it, a short current pulse that radiates a "
+            "radio burst, as lightning does on a vastly larger scale. Click one a few inches from Flash Bee (not "
+            "touching it, and never light a flame near it). <b>Often nothing happens, and that is a good result</b>: "
+            "the sensor is built to reject signals that are not lightning, so this is not a test of your unit. "
+            "STATION and PORTABLE also hide disturbers. "
             "<b>Note:</b> a spark that counts as a strike is a real strike to Flash Bee. It goes into your records, "
             "and if it reads 10 miles or closer it starts the 30-minute countdown and SHELTER."),
           P("Numbers worth knowing", H2),
@@ -877,13 +878,17 @@ def guide_story(toc):
               "On Settings, tap each button and watch it change.",
               "<b>Demo:</b> hold a finger still for 3 seconds. DEMO - NOT REAL and a magenta ring appear, fake strikes "
               "come in. Hold 3 seconds again to stop.",
-              f"<b>Spark test</b>: click a piezo lighter (no flame) a few inches from the sensor. Look for a strike "
-              "or a change on Nerd stats. A spark that counts goes into the records and may start SHELTER; clear the "
-              "records afterwards on the Records page if you want a clean start.",
+              "<b>Sensor check</b>, on Nerd stats: <b>SENSOR</b> says OK, and <b>CAL / ANT</b> says OK with a number close to "
+              "500k: the chip answers, is calibrated and is tuned.",
+              "<b>Interference check</b>, on Nerd stats, away from chargers and computers: <b>SENSOR</b> does not change to "
+              "ENV TOO NOISY, and the second <b>DIST/NOISE</b> number (noise) does not keep climbing.",
               "Unplug the USB cable: the battery shows a percentage, not \"--\".",
               "Plug in again with the switch ON: it charges.",
               "Leave it alone for 5 minutes: the screen goes dark. One touch wakes it.",
           ]),
+          P("<b>What these checks do not show.</b> The demo is simulated, and a good unit often ignores a lighter spark. "
+            "Only real lightning, or a lightning emulator made for this chip, shows that it hears strikes. STATION and "
+            "PORTABLE hide disturbers, so the first DIST/NOISE number stays at 0."),
           P("Optional: WiFi and Home Assistant are set up from the Mac too. See chapter 7.", SMALL),
           CondPageBreak(3 * inch),
           P("Route B: the solderless case (not yet tested)", H2),

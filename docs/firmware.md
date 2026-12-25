@@ -231,6 +231,8 @@ Developer feature: line commands over USB serial (115200, end with newline; ever
 
 **Bench tests affect stored data.** Both `strike` and `burst` count towards lifetime records, active alerts and the battery log, even with `mute on`. Use `demo on` for a preview. After a test, `resetrec` clears all lifetime records and the live strike history, including any countdown. It leaves the battery log intact.
 
+**What each check proves.** `SENSOR OK` and `CAL / ANT ... OK` near 500k on Nerd stats mean that the chip answers, its clocks are calibrated and the antenna is tuned. The demo, `strike`, `burst`, `dist` and `noise` are simulated and never touch the receiver. Only real lightning or a lightning emulator for the AS3935 tests reception; a piezo lighter does not, and a good unit often ignores the spark. The two numbers in `DIST/NOISE` are separate counts: disturbers (always 0 in STATION and PORTABLE, which mask them) and noise alarms.
+
 - `help`, `status`, `records`
 - `strike <km> <energy>`: km in 0 (unknown) 1 5 6 8 10 12 14 17 20 24 27 31 34 37 40 63; energy 0..2097151
 - `burst <n> <interval_ms>` (interval >= 50), `burst stop`; prints `[CON] burst done`
