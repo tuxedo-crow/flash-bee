@@ -93,12 +93,13 @@ void drawChart() {
 
   // Bars: bin k back from the current one starts at binStartMs - k*5min
   uint16_t mx = 0;
+  uint32_t curAge = now - S.binStartMs;          // age of the current bin's start
   for (int k = 0; k < BIN_COUNT; k++) {
+    if (k == BIN_COUNT - 1 && chartX(curAge + (uint32_t)(k - 1) * BIN_MS) - 1 <= CH_X0 + 1) break;   // the oldest bar is too narrow to draw
     uint16_t c = S.binCnt[(S.binHead - k + BIN_COUNT) % BIN_COUNT];
     if (c > mx) mx = c;
   }
   uint16_t scale = mx < 5 ? 5 : mx;
-  uint32_t curAge = now - S.binStartMs;          // age of the current bin's start
   for (int k = 0; k < BIN_COUNT; k++) {
     uint16_t c = S.binInit ? S.binCnt[(S.binHead - k + BIN_COUNT) % BIN_COUNT] : 0;
     uint32_t ageStart = curAge + (uint32_t)k * BIN_MS;          // older edge
@@ -144,7 +145,7 @@ void f2bTap(uint32_t tapMs) {
       f2b.hist[0] = sec;
       if (f2b.histN < F2B_HIST) f2b.histN++;
       const Stats &S = *st;
-      f2b.sensorHad = S.strikeCount > 0 && tapMs - S.lastStrikeMs <= F2B_SENSOR_MS;
+      f2b.sensorHad = S.strikeCount > 0 && millis() - S.lastStrikeMs <= F2B_SENSOR_MS;   // not tapMs: a strike may have come since the touch
       f2b.sensorDemo = demoActive;
       f2b.sensorD = S.lastDist;
       char mi[8], km[8];
@@ -168,17 +169,49 @@ void f2bTick(uint32_t now) {
     // Taps are timestamped on contact, then classified after release. Give an on-time tap
     // its normal classification window even when it straddles the 60 s deadline.
     if (curPage == PAGE_F2B && ts.down && ts.downMs - f2b.startMs < F2B_TIMEOUT_MS &&
-        now - ts.downMs <= TAP_MAX_MS + TOUCH_GAP_MS) return;
+        now - ts.downMs <= F2B_PRESS_MAX_MS + TOUCH_GAP_MS) return;
     f2b.state = F2B_TOOFAR;
     uiDirty = true;
     LOG.println("[F2B] no thunder within 60 s - too far to hear");
   }
 }
 
+// A real strike does not take the user off this page, so it shows the alert itself. y=34..41: between the title
+// (ends y=29) and the circle (top y=46); the longest text is 21 chars = 126 px (x 57..182), the glass there is
+// about 167 px wide. Same order as drawAlertLabel, without the countdown and the messages after it: SHELTER, muted,
+// noise holding strikes back, one strike waiting for another, ACTIVITY.
+static void drawF2BAlert() {
+  const char *s;
+  uint16_t c;
+  if (alertStage == ALERT_SHELTER) {
+    s = "GO INDOORS";                                  // drawShelterTag() already shows SHELTER above the title
+    c = demoActive ? C_DEMO : 0xF800;
+  } else if (!demoActive && sensorMuted) {
+    s = "MUTED: ALERTS OFF";
+    c = 0xF800;
+  } else if (!demoActive && !sensorLost && strikeHeld(noiseFault, PROFILES[profEff].freeze)) {
+    s = "TOO NOISY: ALERTS OFF";
+    c = 0xF800;
+  } else if (!demoActive && cgate.n) {
+    s = "NEEDS ANOTHER STRIKE";
+    c = C_ORANGE;
+  } else if (alertStage == ALERT_ACTIVITY) {
+    s = "ACTIVITY";
+    c = demoActive ? C_DEMO : C_ORANGE;
+  } else {
+    return;
+  }
+  spr.setTextDatum(TC_DATUM);
+  spr.setTextSize(1);
+  spr.setTextColor(c, C_BG);
+  spr.drawString(s, CX, 34);
+}
+
 void drawF2B() {
   drawBorder();
   uint32_t now = millis();
   drawPageTitle("FLASH TO BANG", C_GOLD, 1);
+  drawF2BAlert();
   spr.setTextDatum(MC_DATUM);
 
   if (f2b.state == F2B_IDLE) {
@@ -226,7 +259,7 @@ void drawF2B() {
     }
     spr.setTextSize(1);
     spr.setTextColor(C_GREY, C_BG);
-    spr.drawString("tap to start again", CX, 168);
+    spr.drawString("tap to clear", CX, 168);
   } else {                                       // F2B_TOOFAR
     spr.drawCircle(CX, F2B_CY, F2B_R, C_GREY);
     spr.setTextColor(C_ORANGE, C_BG);
@@ -236,10 +269,10 @@ void drawF2B() {
     spr.setTextSize(1);
     spr.setTextColor(C_GREY, C_BG);
     spr.drawString("no thunder in 60 s", CX, F2B_CY + 20);
-    spr.drawString("tap to retry", CX, F2B_CY + 34);
+    spr.drawString("tap to clear", CX, F2B_CY + 34);
   }
 
-  // Last 3 results, newest first: y 184, 194, 204 (visible x 43..197 at y=212)
+  // Last 3 results, newest first: y 186, 196, 206 (visible x 43..197 at y=212)
   if (f2b.histN > 0) {
     spr.setTextSize(1);
     for (int i = 0; i < f2b.histN; i++) {
@@ -359,7 +392,7 @@ void setMnl(uint8_t m) {
   profOverride = true;
   applyMnl();
   LOG.printf("[SET] min lightning %u (chip reports after %u strikes in 15 min) - override until the next profile change%s\n", cfg.mnl,
-                MNL_STRIKES[cfg.mnl], sensorOk ? "" : " (no sensor: not written)");
+                MNL_STRIKES[cfg.mnl], !sensorOk ? " (no sensor: not written)" : mnlNow() != cfg.mnl ? ", used after the alert" : "");
 }
 
 // Screen-off timeout index 0..5 = 30 s, 1, 2, 5, 10 min, never.
@@ -464,6 +497,62 @@ void drawSettings() {
   spr.drawString("tap a button to change", CX, 203);
 }
 
+// ============================ Signal check ============================
+const char* signalName(SignalRating r) {
+  return r == SIGNAL_GOOD ? "GOOD" : r == SIGNAL_FAIR ? "FAIR" : r == SIGNAL_POOR ? "POOR" : "CHECKING";
+}
+
+static uint16_t signalColor(SignalRating r) {
+  return r == SIGNAL_GOOD ? C_GREEN : r == SIGNAL_FAIR ? C_GOLD : r == SIGNAL_POOR ? C_REDORG : C_GREY;
+}
+
+void drawSignal() {
+  drawBorder();
+  drawPageTitle("SIGNAL", C_GOLD, 2);
+  spr.setTextDatum(MC_DATUM);
+  if (!sensorOk || sensorLost) {
+    spr.setTextSize(2);
+    spr.setTextColor(0xF800, C_BG);
+    spr.drawString(sensorOk ? "SENSOR LOST" : "NO SENSOR", CX, CY);
+    return;
+  }
+  uint8_t level = sig.reading();
+  SignalRating r = signalRate(level);
+  uint16_t col = signalColor(r);
+  spr.setTextSize(1);
+  spr.setTextColor(C_GREY, C_BG);
+  spr.drawString("IS THIS A GOOD SPOT?", CX, 48);
+  spr.setTextSize(r == SIGNAL_NONE ? 3 : 5);
+  spr.setTextColor(col, C_BG);
+  spr.drawString(signalName(r), CX, 80);
+
+  int bars = level ? SIG_OVER - level : 0;       // like a phone: more bars = better (level 1 = all 7, too noisy = none)
+  for (int i = 0; i < SIG_MAX; i++) {
+    int bh = 8 + i * 4, bx = CX - 69 + i * 20;
+    if (i < bars)  spr.fillRect(bx, 144 - bh, 16, bh, col);
+    else           spr.drawRect(bx, 144 - bh, 16, bh, C_DIM);
+  }
+  spr.setTextSize(1);
+  spr.setTextColor(C_GREY, C_BG);
+  spr.drawString("SIGNAL QUALITY", CX, 153);
+
+  const char *l1 = "hold still for a", *l2 = "few seconds";
+  if (r == SIGNAL_GOOD)      { l1 = "little electrical noise:"; l2 = "a good place to listen"; }
+  else if (r == SIGNAL_FAIR) { l1 = "it works here, but"; l2 = "try a few feet away"; }
+  else if (r == SIGNAL_POOR) { l1 = "move away from chargers,"; l2 = "computers and lights"; }
+  spr.setTextColor(C_WHITE, C_BG);
+  spr.drawString(l1, CX, 170);
+  spr.drawString(l2, CX, 181);
+  if (sigPrev) {
+    char b[24];
+    snprintf(b, sizeof(b), "last check: %s", signalName(signalRate(sigPrev)));
+    spr.setTextColor(signalColor(signalRate(sigPrev)), C_BG);
+    spr.drawString(b, CX, 196);
+  }
+  spr.setTextColor(C_DIM, C_BG);
+  spr.drawString("tap to check again", CX, 209);
+}
+
 // ============================ Nerd stats ============================
 // At x=100 the counter rows have room for 21 characters before the curved border.
 static const Btn BTN_FILTERS = { 50, 168, 140, 44 };
@@ -494,13 +583,14 @@ void drawNerd() {
   if (!sensorOk)        drawNerdRow(y, "SENSOR", "NOT FOUND", 0xF800);
   else if (sensorLost)  drawNerdRow(y, "SENSOR", "LOST", 0xF800);
   else if (noiseFault)  drawNerdRow(y, "SENSOR", "ENV TOO NOISY", 0xF800);
+  else if (i2cErrTotal) { snprintf(b, sizeof(b), "OK, %lu ERR", (unsigned long)i2cErrTotal); drawNerdRow(y, "SENSOR", b, C_ORANGE); }
   else                  drawNerdRow(y, "SENSOR", "OK", C_WHITE);
   y += dy;
   if (profMode == PM_AUTO) snprintf(b, sizeof(b), "AUTO>%s%s", PROFILES[profEff].name, profPending ? "?" : "");
   else                     snprintf(b, sizeof(b), "%s", PROFILES[profEff].name);
   for (char* c = b; *c; c++) *c = toupper(*c);
   drawNerdRow(y, "PROFILE", b, profMode == PM_STORMCHASE ? C_REDORG : C_WHITE); y += dy;
-  snprintf(b, sizeof(b), "%s 0x%02X / MNL %u%s", cfg.indoor ? "IN" : "OUT", afeValue(), cfg.mnl, profOverride ? " *" : "");
+  snprintf(b, sizeof(b), "%s 0x%02X / MNL %u%s", cfg.indoor ? "IN" : "OUT", afeValue(), mnlNow(), profOverride ? " *" : "");
   drawNerdRow(y, "GAIN/MNL", b, (cfg.indoor || profOverride) ? C_ORANGE : C_WHITE); y += dy;
   snprintf(b, sizeof(b), "%s%s", alertName(alertStage), demoActive ? " (demo)" : "");
   drawNerdRow(y, "ALERT", b, demoActive ? C_DEMO : alertStage == ALERT_SHELTER ? 0xF800

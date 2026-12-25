@@ -1,5 +1,5 @@
 // -- Network: WiFi, OTA, MQTT, Home Assistant discovery, remote log and remote commands --------------------
-// Nothing here may block loop() for long (the task watchdog reboots after 8 s, one loop pass takes about 70 ms):
+// Nothing here may block loop() for long (the task watchdog reboots after 8 s, one loop pass takes about 35 to 55 ms):
 //   - WiFi.begin() runs once per attempt; an attempt that fails after WIFI_ATTEMPT_MS backs off 5 s doubling to 60 s.
 //   - MQTT: TCP connect <= 1.5 s, CONNACK wait <= 2 s (PubSubClient socket timeout), backoff 5 s doubling to 60 s.
 //   - A hostname (not an IP) is resolved in a small task, so a dead DNS server cannot stall the loop.
@@ -119,29 +119,6 @@ void mqttCallback(char* topic, uint8_t* payload, unsigned int len) {
   xQueueSend(netCmdQ, line, 0);
 }
 
-// Commands that could cut the device off, hang it, dump the screen, wipe the records (resetrec also clears a live
-// SHELTER and the 30-30 countdown) or write NVS from outside are refused when they arrive over MQTT. The setter
-// forms of wifi, ota, mqtt, sleep, sensev, battcut and splash are refused too: only their no-argument status form (plus `mqtt dump`) runs.
-bool conMqttAllowed(const char* raw) {
-  char t0[12] = "", t1[12] = "";
-  int k = 0;
-  const char* p = raw;
-  for (; k < 2; k++) {
-    while (*p == ' ' || *p == '\t') p++;
-    char* t = k == 0 ? t0 : t1;
-    size_t i = 0;
-    while (*p && *p != ' ' && *p != '\t') { if (i < 11) t[i++] = (char)tolower((unsigned char)*p); p++; }
-    t[i] = '\0';
-  }
-  if (!strcmp(t0, "factory") || !strcmp(t0, "hang") || !strcmp(t0, "shot") || !strcmp(t0, "mqttcmd") || !strcmp(t0, "tune")
-      || !strcmp(t0, "fault") || !strcmp(t0, "strike") || !strcmp(t0, "burst") || !strcmp(t0, "resetrec")) return false;
-  if (!strcmp(t0, "wifi") || !strcmp(t0, "ota")) return t1[0] == '\0';          // status only
-  if (!strcmp(t0, "mqtt")) return t1[0] == '\0' || !strcmp(t1, "dump");         // status and dump only
-  if (!strcmp(t0, "battcut")) return t1[0] == '\0';                              // status only (`battcut test` powers the device off)
-  if (!strcmp(t0, "sleep") || !strcmp(t0, "splash") || !strcmp(t0, "battlog") || !strcmp(t0, "sensev")) return t1[0] == '\0';     // status only
-  return true;
-}
-
 void conRunLine(const char* line, bool fromMqtt) {
   char tmp[CON_LINE_MAX + 1];
   strlcpy(tmp, line, sizeof(tmp));
@@ -201,6 +178,7 @@ static void otaOnProgress(unsigned int done, unsigned int total) {
 static void otaOnEnd() {
   otaPct = 100;
   LOG.println("[OTA] end - rebooting");
+  persistFlush("ota");                                // strikes of the last 10 s before the update
   otaDraw("UPDATED", "REBOOTING");
   otaActive = false;
 }
@@ -210,7 +188,9 @@ static void otaOnError(ota_error_t err) {
                   : err == OTA_CONNECT_ERROR ? "connect failed" : err == OTA_RECEIVE_ERROR ? "receive failed"
                   : err == OTA_END_ERROR ? "end failed" : "unknown";
   LOG.printf("[OTA] error: %s\n", why);
+  if (otaActive) blindTick(blindWatch, true, millis());   // it had started: loop() stood still, strikes may be lost
   otaActive = false;
+  uiDirty = true;                                     // a full frame over the UPDATING picture
 }
 
 static void otaStart() {
@@ -264,10 +244,11 @@ static size_t buildState(char* out, size_t n) {
   const char* sensor = !sensorOk ? "not_found" : sensorLost ? "lost" : "ok";
   return snprintf(out, n,
     "{\"strikes\":%d,\"dist_km\":%s,\"dist\":\"%s\",\"energy\":%s,\"last_strike_s\":%s,\"alert\":\"%s\","
-    "\"clear_left_s\":%s,\"noise_fault\":%s,\"sensor\":\"%s\",\"nf\":%u,\"wd\":%u,\"sr\":%u,\"mnl\":%u,"
+    "\"clear_left_s\":%s,\"clear_gap\":%s,\"noise_fault\":%s,\"muted\":%s,\"sensor\":\"%s\",\"nf\":%u,\"wd\":%u,\"sr\":%u,\"mnl\":%u,"
     "\"profile\":\"%s\",\"profile_mode\":\"%s\",\"battery_pct\":%s,\"battery_mv\":%s,\"rssi\":%s,\"uptime_s\":%lu}",
-    S.strikeCount, dk, dist, en, last, alName, clr, noiseFault ? "true" : "false", sensor, noiseFloor, watchdog,
-    spikeRej, cfg.mnl, PROFILES[profEff].name, PMODE_NAME[profMode], batp, batm, rssi,
+    S.strikeCount, dk, dist, en, last, alName, clr,
+    (S.clearRunning ? clearHadGap(blindWatch, S) : blindWatch.endGap) ? "true" : "false", noiseFault ? "true" : "false", sensorMuted ? "true" : "false", sensor, noiseFloor, watchdog,
+    spikeRej, mnlNow(), PROFILES[profEff].name, PMODE_NAME[profMode], batp, batm, rssi,
     (unsigned long)(uptimeMs() / 1000ULL));
 }
 
@@ -290,7 +271,7 @@ static const HaEnt HA_ENTS[HA_DISC_COUNT] = {
   { "sensor", "rssi", "WiFi signal", "{{ value_json.rssi }}", "\"device_class\":\"signal_strength\",\"unit_of_measurement\":\"dBm\",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\"" },
   { "sensor", "noise_floor", "Noise floor", "{{ value_json.nf }}", "\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\",\"icon\":\"mdi:waveform\"" },
   { "binary_sensor", "noise_fault", "Noise fault", "{{ 'ON' if value_json.noise_fault else 'OFF' }}", "\"device_class\":\"problem\"" },
-  { "binary_sensor", "sensor_ok", "Sensor", "{{ 'ON' if value_json.sensor != 'ok' else 'OFF' }}", "\"device_class\":\"problem\"" },
+  { "binary_sensor", "sensor_ok", "Sensor", "{{ 'ON' if value_json.sensor != 'ok' or value_json.muted else 'OFF' }}", "\"device_class\":\"problem\"" },
   { "select", "profile", "Profile", "{{ value_json.profile_mode }}", "\"options\":[\"auto\",\"station\",\"portable\",\"stormchase\"],\"command_topic\":\"~/cmd\",\"command_template\":\"profile {{ value }}\",\"icon\":\"mdi:tune\"" },
 };
 
@@ -360,7 +341,7 @@ static bool netStalled(uint32_t t0, const char* what, uint32_t &nextMs, uint32_t
 }
 
 static void netTaskFn(void*) {
-  uint32_t nextMs = 0, backoff = MQTT_BACKOFF_MIN;
+  uint32_t nextMs = millis(), backoff = MQTT_BACKOFF_MIN;
   IPAddress ip;
   bool ipOk = false;
   uint32_t ipMs = 0;
@@ -395,13 +376,15 @@ static void netTaskFn(void*) {
         netBusySince = 0;
       }
       mqttState = MQTT_ST_OFF;
+      nextMs = now;                                     // keep it fresh: compared as signed, a time 25 days back would block every attempt
+      backoff = MQTT_BACKOFF_MIN;
       while (xQueueReceive(netOutQ, &m, 0) == pdTRUE) {}
       continue;
     }
     if (mqttResetReq) {
       mqttResetReq = false;
       netBusySince = now ? now : 1; netOp = 3;
-      if (mqtt.connected()) mqtt.disconnect();
+      if (mqtt.connected()) { mqtt.publish(s.avail, "offline", true); mqtt.disconnect(); }   // s: still the old broker and prefix
       netStop();
       netBusySince = 0;
       ipOk = false;
@@ -511,17 +494,19 @@ static bool netSend(NetMsg &m) {
   return netOutQ && xQueueSend(netOutQ, &m, 0) == pdTRUE;
 }
 
-// A real strike (loop context): its own JSON message, then a fresh state.
-void mqttQueueStrike(uint32_t e, uint8_t d) {
+// A real strike (loop context): its own JSON message, then a fresh state. ageMs > 0: an earlier strike believed now
+// (confirm_gate.h); several arrive at once, so each may wait briefly for room in the queue.
+void mqttQueueStrike(uint32_t e, uint8_t d, uint32_t ageMs) {
   if (!netWanted() || !ncfg.mHost[0]) return;
   mqttStateDirty = true;
-  if (mqttState != MQTT_ST_UP || !netOutQ || uxQueueSpacesAvailable(netOutQ) == 0) return;   // not connected: dropped
+  if (mqttState != MQTT_ST_UP || !netOutQ || (!ageMs && uxQueueSpacesAvailable(netOutQ) == 0)) return;   // not connected: dropped
   NetMsg m;
-  StrikeMsg sm = { e, d, (uint32_t)(uptimeMs() / 1000ULL) };
+  StrikeMsg sm = { e, d, (uint32_t)((uptimeMs() - ageMs) / 1000ULL) };
   m.len = buildStrike(sm, (char*)m.payload, sizeof(m.payload));
   m.retain = 0;
   strlcpy(m.topic, tStrike, sizeof(m.topic));
-  netSend(m);
+  if (ageMs) xQueueSend(netOutQ, &m, pdMS_TO_TICKS(50));
+  else netSend(m);
 }
 
 // Loop side, while connected: discovery (one document per pass), state, log lines. Everything is built here and
@@ -529,8 +514,8 @@ void mqttQueueStrike(uint32_t e, uint8_t d) {
 static void mqttFeed(uint32_t now) {
   if (mqttConnSeq != mqttSeenSeq) {                    // a new connection: announce again
     mqttSeenSeq = mqttConnSeq;
-    discIdx = ncfg.haDisc ? 0 : -1;
-    discRemove = false;
+    discIdx = 0;
+    discRemove = !ncfg.haDisc;                         // off: clear them again, `ha off` may have come while offline
     mqttStateDirty = true;
   }
   if (mqttState != MQTT_ST_UP || !netOutQ) return;
@@ -662,7 +647,7 @@ void netTick(uint32_t now) {
       wifiBegin();
       break;
     case WIFI_ST_CONNECTING:
-      if (WiFi.status() == WL_CONNECTED) {
+      if (WiFi.isConnected()) {                         // not status(): that stays WL_CONNECTED after a loss with reason 2
         wifiState = WIFI_ST_UP;
         wifiBackoff = WIFI_BACKOFF_MIN;
         LOG.printf("[WIFI] connected to %s, IP %s, RSSI %d\n", ncfg.ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
@@ -677,7 +662,7 @@ void netTick(uint32_t now) {
       }
       break;
     case WIFI_ST_UP:
-      if (WiFi.status() != WL_CONNECTED) {
+      if (!WiFi.isConnected()) {
         LOG.println("[WIFI] connection lost");
         netTaskRun = false;
         wifiState = WIFI_ST_RETRY;
@@ -819,19 +804,22 @@ static void mqttStatusLine() {
 // Print the state document and every discovery document with their sizes, so the JSON can be checked offline.
 static void mqttDump() {
   char buf[MQTT_BUF_SIZE], topic[NET_TOPIC_MAX + 40];
-  Serial.setTxTimeoutMs(300);                         // long lines: wait for USB instead of dropping them
+  auto doc = [&](size_t n) { usbDump(buf, n); usbDump("\n", 1); };
+  usbDumpBegin();
   size_t n = buildState(buf, sizeof(buf));
-  LOG.printf("[MQTT] state %s (%u bytes)\n%s\n", tState, (unsigned)n, buf);
+  usbDumpf("[MQTT] state %s (%u bytes)\n", tState, (unsigned)n);
+  doc(n);
   for (int i = 0; i < HA_DISC_COUNT; i++) {
-    esp_task_wdt_reset();
     n = buildDisc(i, topic, sizeof(topic), buf, sizeof(buf));
-    bool fits = 5 + 2 + strlen(topic) + n <= MQTT_BUF_SIZE;
-    LOG.printf("[MQTT] disc %s (%u bytes, %s)\n%s\n", topic, (unsigned)n, fits ? "fits" : "TOO BIG", buf);
+    bool fits = n < NET_PAYLOAD_MAX && 5 + 2 + strlen(topic) + n <= MQTT_BUF_SIZE;   // the first is what mqttFeed() checks
+    usbDumpf("[MQTT] disc %s (%u bytes, %s)\n", topic, (unsigned)n, fits ? "fits" : "TOO BIG");
+    doc(n);
   }
   StrikeMsg m = { 123456, 14, 77 };
   n = buildStrike(m, buf, sizeof(buf));
-  LOG.printf("[MQTT] strike %s (%u bytes)\n%s\n", tStrike, (unsigned)n, buf);
-  Serial.setTxTimeoutMs(1);
+  usbDumpf("[MQTT] strike %s (%u bytes)\n", tStrike, (unsigned)n);
+  doc(n);
+  usbDumpEnd();
 }
 
 bool conMqtt(int n, char** tok) {

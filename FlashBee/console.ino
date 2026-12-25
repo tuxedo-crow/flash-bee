@@ -24,6 +24,32 @@ static bool validDist(long km) {
   return false;
 }
 
+// -- Long dumps (`shot`, `battlog`, `mqtt dump`): USB only -------------------------------------
+// They wait for the computer instead of dropping bytes. If it stops reading (a script that was closed), every write to the
+// full buffer waits 20 x the timeout (core 3.3.10), so the first short write ends the dump: without that the sensor is
+// not read for minutes, or the 8 s watchdog reboots the board and a live SHELTER is gone.
+static void usbDumpBegin() { usbDumpOk = true; Serial.setTxTimeoutMs(20); }
+
+static void usbDump(const char* s, size_t n) {
+  if (!usbDumpOk || !n) return;
+  esp_task_wdt_reset();
+  usbDumpOk = Serial.write((const uint8_t*)s, n) == n;
+}
+
+void usbDumpf(const char* fmt, ...) {
+  char b[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  if (n > 0) usbDump(b, min((size_t)n, sizeof(b) - 1));
+}
+
+static void usbDumpEnd() {
+  Serial.setTxTimeoutMs(1);
+  if (!usbDumpOk) LOG.println("[CON] dump stopped: nobody reads the port");
+}
+
 // The text after the first `skip` words of the raw line (spaces kept): wifi / ota / mqtt values may contain spaces.
 static const char* conRest(const char* raw, int skip) {
   const char* p = raw;
@@ -37,7 +63,7 @@ static const char* conRest(const char* raw, int skip) {
 
 static void conHelp() {
   LOG.println("[CON] commands: help status strike <km> <energy> | burst <n> <ms>|stop | dist noise | mute on|off");
-  LOG.println("[CON] page <0-5> next prev | tap <x> <y> | swipe l|r | hold <x> <y> | demo on|off");
+  LOG.println("[CON] page <0-6> next prev | tap <x> <y> | swipe l|r | hold <x> <y> | demo on|off");
   LOG.println("[CON] set gain in|out | set units mi|km | set bright 0|1|2 | set rot 0-3 | records resetrec");
   LOG.println("[CON] set mnl 0-3 | set scr 0-5 (30s 1m 2m 5m 10m never) | resetfilters  (set gain / set mnl: live override, not saved)");
   LOG.println("[CON] profile [auto|station|portable|stormchase]  (stormchase is never saved)");
@@ -45,13 +71,14 @@ static void conHelp() {
   LOG.println("[CON] mqtt [host|port|user|pass|prefix <value>|forget|dump] | mqttcmd <line> (test: run a line as if from MQTT)");
   LOG.println("[CON] splash | splash <text up to 31 chars> | splash off | splash show  (boot dedication line, saved; show = draw it for 5 s)");
   LOG.println("[CON] tune  (sweep the antenna cap on the IRQ wire, save it, ~4 s)");
-  LOG.println("[CON] sleep | sleep on|off | sleep usb on|off | sleep cycle on|off  (cycle = test: 10 min each of plain light sleep and allon (the normal sleep), counts INT_L with the screen off on battery; light sleep while the screen is off; usb on = test: sleep with a USB host; not saved)");
+  LOG.println("[CON] sleep | sleep on|off | sleep usb on|off | sleep cycle on|off  (cycle = test, needs sleep on: 10 min each of plain light sleep and allon (the normal sleep), counts INT_L with the screen off on battery; light sleep while the screen is off; usb on = test: sleep with a USB host; not saved)");
   LOG.println("[CON] fault i2c on|off | fault nh | fault cfg | fault netstall <s>");
+  LOG.println("[CON] fault strike <km> <energy>  (test: a sensor strike: muted, held in noise, or used and recorded)");
   LOG.println("[CON] heaplow | heaplow reset  (minimum-free-heap lows: when, which stage, what the net task did)");
   LOG.println("[CON] battlog | battlog now | battlog reset  (battery run log in NVS, one entry per 10 min, 48 h; now = save the open interval; reset = erase)");
   LOG.println("[CON] sensev | sensev reset  (AS3935 interrupt counters and the last 16 events, timed against light-sleep wakes; RAM only)");
-  LOG.println("[CON] battcut | battcut test  (low-battery cutoff state; test = run the cutoff now: deep sleep, wakes every 10 min, resumes above 3.75 V)");
-  LOG.println("[CON] diag reset | factory flush hang shot rst");
+  LOG.println("[CON] battcut | battcut test  (low-battery cutoff state; test = run the cutoff now: deep sleep, wakes every 10 min, resumes above 3.80 V)");
+  LOG.println("[CON] diag reset | factory (then restarts) flush hang shot rst");
   LOG.println("[CON] km codes: 0 (unknown) 1 5 6 8 10 12 14 17 20 24 27 31 34 37 40 63 (out of range); energy 0..2097151");
 }
 
@@ -63,7 +90,8 @@ static void sensEvPrint() {
   LOG.printf("[SENSEV] intL that woke the board, by ms into that sleep: <50=%lu <200=%lu <500=%lu >=500=%lu\n",
              (unsigned long)sevSeg[0], (unsigned long)sevSeg[1], (unsigned long)sevSeg[2], (unsigned long)sevSeg[3]);
   sleepCyclePrint("[SENSEV]");
-  uint32_t n = sevTotal < SENSEV_N ? sevTotal : SENSEV_N;
+  uint32_t most = conFromMqtt ? 10 : SENSEV_N;      // over MQTT only the newest: the whole ring would push other lines out of the log queue
+  uint32_t n = sevTotal < most ? sevTotal : most;
   for (uint32_t i = 0; i < n; i++) {
     const SensEv& r = sevRing[(sevTotal - n + i) % SENSEV_N];
     char wk[14] = "never", run[14] = "never", ex[24] = "", sg[8] = "-";
@@ -71,10 +99,14 @@ static void sensEvPrint() {
     if (r.sinceWakeMs != SENSEV_NONE) snprintf(wk, sizeof(wk), "%lu", (unsigned long)r.sinceWakeMs);
     if (r.sinceRunMs != SENSEV_NONE) snprintf(run, sizeof(run), "%lu", (unsigned long)r.sinceRunMs);
     if (r.reason == 'L') snprintf(ex, sizeof(ex), " e=%lu d=%u", (unsigned long)r.energy, r.dist);
-    LOG.printf("[SENSEV] %lu up=%lus %c sinceWake=%sms sinceRun=%sms seg=%sms%s screen=%s slept60=%d%s cell=%lumV\n",
+    if (r.reason == 'N') snprintf(ex, sizeof(ex), " n=%lu", (unsigned long)r.energy);
+    LOG.printf("[SENSEV] %lu up=%lus %c sinceWake=%sms sinceRun=%sms seg=%sms%s nf=%u wd=%u%s screen=%s slept60=%d%s%s%s cell=%lumV\n",
                (unsigned long)(sevTotal - n + i), (unsigned long)r.upS, (char)r.reason, wk, run, sg, ex,
+               r.noise & 7, r.noise >> 4, (r.noise & 8) ? " noisy" : "",
                (r.flags & SENSEV_FL_SCREEN) ? "on" : "off", (r.flags & SENSEV_FL_SLEPT) ? 1 : 0,
-               (r.flags & SENSEV_FL_MUTED) ? " muted" : "", (unsigned long)r.battMv * 2);
+               (r.flags & SENSEV_FL_MUTED) ? " muted" : "", (r.flags & SENSEV_FL_HELD) ? " held" : "",
+               (r.flags & SENSEV_FL_UNCONF) ? " unconfirmed" : "",
+               (unsigned long)r.battMv * 2);
   }
 }
 
@@ -98,9 +130,9 @@ static void conStatus() {
                 (unsigned)curPage, pageName(curPage), demoActive, sensorOk,
                 sensorBus == BUS_SD ? "SD" : sensorBus == BUS_WIRE ? "D4D5" : "none", cfg.indoor ? "in" : "out",
                 cfg.miles ? "mi" : "km", cfg.bright, cfg.rot, noiseFloor, watchdog, spikeRej);
-  LOG.printf("[STATUS] alert=%s mnl=%u scr=%u(%s) screen=%s sensorLost=%d i2cFails=%u noiseFault=%d faultI2c=%d\n",
-                alertName(alertStage), cfg.mnl, cfg.scr, scrName(), screenOn ? "on" : "off", sensorLost, i2cFails,
-                noiseFault, faultI2c);
+  LOG.printf("[STATUS] alert=%s mnl=%u scr=%u(%s) screen=%s glow=%u sensorLost=%d i2cFails=%u noiseFault=%d held=%lu faultI2c=%d\n",
+                alertName(alertStage), mnlNow(), cfg.scr, scrName(), screenOn ? "on" : "off", blGlow, sensorLost, i2cFails,
+                noiseFault, (unsigned long)heldStrikes, faultI2c);
   const HistSummary &hs = histSummary(realStats, now);
   int n = hs.rangeN;
   bool capped = hs.capped;
@@ -110,23 +142,23 @@ static void conStatus() {
                 realStats.histCount, n, capped ? "+" : "", tr == TREND_NONE ? "none" : trendText(tr));
   long left = 0;
   if (realStats.clearRunning) { uint32_t el = now - realStats.clearFromMs; left = el >= CLEAR_MS ? 0L : (long)((CLEAR_MS - el) / 1000UL); }
-  LOG.printf("[STATUS] allclear running=%d show=%d remaining=%lds muted=%d\n", realStats.clearRunning,
-                realStats.clearDoneShow, left, sensorMuted);
-  LOG.printf("[STATUS] antenna tunCap=%u lcoHz=%lu saved=%s\n", tunCap, (unsigned long)lcoHz,
-                tunSaved == 0xFF ? "no" : "yes");
+  LOG.printf("[STATUS] allclear running=%d show=%d remaining=%lds muted=%d unconfirmed=%u\n", realStats.clearRunning,
+                realStats.clearDoneShow, left, sensorMuted, cgate.n);
+  LOG.printf("[STATUS] antenna tunCap=%u lcoHz=%lu saved=%s cal=%s i2cErr=%lu lostN=%u reinitN=%u\n", tunCap, (unsigned long)lcoHz,
+                tunSaved == 0xFF ? "no" : "yes", rcoCalOk ? "ok" : "fail", (unsigned long)i2cErrTotal, sensorLostN, cfgReinitN);
   LOG.printf("[STATUS] records closest=%u energy=%lu stormMax=%lu total=%lu storms=%lu\n", rec.closestKm,
                 (unsigned long)rec.maxEnergy, (unsigned long)rec.stormMax, (unsigned long)rec.total,
                 (unsigned long)rec.storms);
   sleepStatus("[STATUS]");
   LOG.printf("[STATUS] build %s %s\n", BUILD_GIT, BUILD_DATE);
-  LOG.printf("[STATUS] diag boot=%lu crash=%lu lastCrash=%u(%s) heap=%lu burstLeft=%lu\n",
-                (unsigned long)bootCount, (unsigned long)crashCount, lastCrash,
-                lastCrash ? resetName(lastCrash) : "none", (unsigned long)ESP.getFreeHeap(),
+  LOG.printf("[STATUS] diag boot=%lu reset=%s crash=%lu lastCrash=%u(%s) brownout=%lu heap=%lu burstLeft=%lu\n",
+                (unsigned long)bootCount, resetName(bootReason), (unsigned long)crashCount, lastCrash,
+                lastCrash ? resetName(lastCrash) : "none", (unsigned long)brownCount, (unsigned long)ESP.getFreeHeap(),
                 (unsigned long)burstLeft);
   if (crumbSaved.magic == CRUMB_MAGIC) { char cb[96]; crumbText(crumbSaved, cb, sizeof(cb)); LOG.printf("[STATUS] crumb %s\n", cb); }
   else LOG.println("[STATUS] crumb none");
   battLogStatus("[STATUS]");
-  heapLowPrint("[STATUS]");
+  heapLowPrint("[STATUS]", !conFromMqtt);          // the entries would push the alert lines out of the 16-line MQTT ring (`heaplow` shows them)
 }
 
 // Screenshot: redraw the current page into the sprite like the next frame, dump it as RGB565 hex.
@@ -134,25 +166,26 @@ static void conShot() {
   static char row[240 * 4 + 1];
   CRUMB(CS_SHOT);
   drawUIFrame(millis());                                   // same renderer as the loop, without the push
-  Serial.setTxTimeoutMs(200);
-  Serial.println("[SHOT] begin 240 240");
-  for (int y = 0; y < 240; y++) {
-    esp_task_wdt_reset();
+  usbDumpBegin();
+  usbDumpf("[SHOT] begin 240 240\n");
+  for (int y = 0; y < 240 && usbDumpOk; y++) {
     for (int x = 0; x < 240; x++) {
       snprintf(row + x * 4, 5, "%04X", y < (int)sprH ? (unsigned)spr.readPixel(x, y) : 0u);   // rows the sprite lacks are black on the panel
     }
-    Serial.printf("[SHOT] %d ", y);
-    Serial.write((const uint8_t*)row, 240 * 4);
-    Serial.println();
+    usbDumpf("[SHOT] %d ", y);
+    usbDump(row, 240 * 4);
+    usbDump("\n", 1);
   }
-  Serial.println("[SHOT] end");
-  Serial.setTxTimeoutMs(1);
+  usbDumpf("[SHOT] end\n");
+  usbDumpEnd();
 }
 
 static void injectStrike(uint32_t e, uint8_t d) {
   LOG.printf("[CON] strike dist=%u energy=%lu%s\n", d, (unsigned long)e, d == DIST_UNKNOWN ? " (unknown distance)" : "");
   onRealStrike(e, d);
 }
+
+static void conRestart() { Serial.flush(); delay(100); ESP.restart(); }
 
 static void conGesture(TouchEvt type, int x, int y) {
   screenWake("console");                           // a gesture draws: wake first
@@ -174,7 +207,7 @@ static void conExecInner(char* line) {
   if (IS("help")) { conHelp(); conOk("help"); }
   else if (IS("status")) { conStatus(); conOk("status"); }
   else if (IS("heaplow")) {
-    if (n == 1) { heapLowPrint("[CON]"); conOk("heaplow"); }
+    if (n == 1) { heapLowPrint("[CON]", true); conOk("heaplow"); }
     else if (n == 2 && strcasecmp(tok[1], "reset") == 0) {
       heapRecClear();
       memset(&heapFail, 0, sizeof(heapFail));
@@ -209,6 +242,7 @@ static void conExecInner(char* line) {
     if (n == 2 && !strcmp(tok[1], "on"))       sensorMuted = true;
     else if (n == 2 && !strcmp(tok[1], "off")) sensorMuted = false;
     else { conErr("mute on|off"); return; }
+    uiDirty = mqttStateDirty = true;               // both show it
     conOk("mute");
   }
   else if (IS("splash")) {
@@ -251,6 +285,9 @@ static void conExecInner(char* line) {
     bool usb = n == 3 && !strcasecmp(tok[1], "usb") && (!strcasecmp(tok[2], "on") || !strcasecmp(tok[2], "off"));
     bool cyc = n == 3 && !strcasecmp(tok[1], "cycle") && (!strcasecmp(tok[2], "on") || !strcasecmp(tok[2], "off"));
     if (n == 1) sleepStatus("[SLEEP]");
+    else if (cyc && !strcasecmp(tok[2], "on") && !sleepEnabled) {   // it would compare two modes in which the board never slept
+      conErr("light sleep is off: send `sleep on` first"); return;
+    }
     else if (cyc) {
       sleepCycleStart(!strcasecmp(tok[2], "on"));
       LOG.println(sleepCycleOn ? "[SLEEP] cycle on: plain, allon, 10 min each (not saved)" : "[SLEEP] cycle off");
@@ -287,7 +324,7 @@ static void conExecInner(char* line) {
     onNoiseHigh(); conOk("noise");
   }
   else if (IS("page")) {
-    if (n != 2 || !parseInt(tok[1], 0, PAGE_COUNT - 1, a)) { conErr("page <0-5>"); return; }
+    if (n != 2 || !parseInt(tok[1], 0, PAGE_COUNT - 1, a)) { conErr("page <0-6>"); return; }
     screenWake("console"); lastTouchMs = millis(); setPage((Page)a, "console"); conOk("page");
   }
   else if (IS("next")) { conGesture(EV_SWIPE_LEFT, 200, 120); conOk("next"); }
@@ -315,6 +352,7 @@ static void conExecInner(char* line) {
     else if (n == 2 && strcasecmp(tok[1], "off") == 0) want = false;
     else { conErr("demo on|off"); return; }
     if (want != demoActive) conGesture(EV_LONG_PRESS, 120, 120);   // the long-press handler toggles demo
+    if (want != demoActive) { conErr("demo not started: a real alert is on, or the sensor is lost"); return; }
     conOk("demo");
   }
   else if (IS("set")) {
@@ -359,7 +397,13 @@ static void conExecInner(char* line) {
       cfgCheckMs = millis() - CONFIG_CHECK_MS;     // check on the next pass
       LOG.println("[CON] fault cfg: REG0x01 corrupted, config check due now");
     }
-    else { conErr("fault i2c on|off | fault nh | fault cfg | fault netstall <s>"); return; }
+    else if (n == 4 && strcasecmp(tok[1], "strike") == 0) {
+      if (!parseInt(tok[2], 0, 63, a) || !validDist(a) || !parseInt(tok[3], 0, 2097151, b)) {
+        conErr("fault strike <km code> <energy 0..2097151>"); return;
+      }
+      sensorStrike((uint32_t)b, (uint8_t)a);       // same decision as a real INT_L, unlike `strike`
+    }
+    else { conErr("fault i2c on|off | fault nh | fault cfg | fault netstall <s> | fault strike <km> <energy>"); return; }
     conOk("fault");
   }
   else if (IS("records")) { conRecords(); conOk("records"); }
@@ -368,7 +412,7 @@ static void conExecInner(char* line) {
     if (n == 2 && strcasecmp(tok[1], "reset") == 0) { diagReset(); conOk("diag reset"); }
     else conErr("diag reset");
   }
-  else if (IS("factory")) { factoryReset(); LOG.println("[CON] factory done"); conOk("factory"); }
+  else if (IS("factory")) { factoryReset(); LOG.println("[CON] factory done, restarting"); conOk("factory"); conRestart(); }
   else if (IS("flush")) { persistFlush("console"); conOk("flush"); }
   else if (IS("hang")) {
     conOk("hang");
@@ -376,7 +420,7 @@ static void conExecInner(char* line) {
     while (true) {}                                // no esp_task_wdt_reset(): the task watchdog must reboot us
   }
   else if (IS("shot")) { screenWake("console"); conShot(); conOk("shot"); }
-  else if (IS("rst")) { conOk("rst"); Serial.flush(); delay(100); ESP.restart(); }
+  else if (IS("rst")) { persistFlush("rst"); conOk("rst"); conRestart(); }
   else conErr("unknown command (try help)");
   #undef IS
 }
@@ -463,13 +507,14 @@ static void heapLowText(const HeapLow& h, char* b, size_t n) {
            h.wifi < 4 ? WIFI_NAME[h.wifi] : "?", h.rssi, h.mqtt, h.logq, h.outq, (unsigned long)h.drop);
 }
 
-// Print the ring, oldest first. tag is "[STATUS]", "[BOOT]" or "[CON]".
-void heapLowPrint(const char* tag) {
+// Print the ring, oldest first (entries = false: only the totals). tag is "[STATUS]", "[BOOT]" or "[CON]".
+void heapLowPrint(const char* tag, bool entries) {
   if (!heapRecValid()) { LOG.printf("%s heaplow none\n", tag); return; }
   bool fo = heapFail.magic == HEAPLOW_MAGIC;
   LOG.printf("%s heaplow count=%lu fails=%lu lastfail=%lu@%lus\n", tag, (unsigned long)heapRec.count,
              (unsigned long)(fo ? heapFail.count : 0), (unsigned long)(fo ? heapFail.lastSize : 0),
              (unsigned long)(fo ? heapFail.lastUpS : 0));
+  if (!entries) return;
   uint32_t n = heapRec.count < HEAPLOW_N ? heapRec.count : HEAPLOW_N;
   for (uint32_t i = 0; i < n; i++) {
     const HeapLow& h = heapRec.e[(heapRec.head + HEAPLOW_N - n + i) % HEAPLOW_N];

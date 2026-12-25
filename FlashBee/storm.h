@@ -16,7 +16,7 @@
 // Storm chart: 60 min of dots, strike counts in 5-min bins (bins are exact even if hist overflows)
 #define CHART_MS          3600000UL
 #define BIN_MS            300000UL
-#define BIN_COUNT         12
+#define BIN_COUNT         13             // 12 whole bins and the current one: together they always reach back 60 min
 
 // 30-30 rule all-clear: any strike at <= 10 mi (16 km) restarts a 30-min countdown
 #define CLEAR_KM          16
@@ -120,7 +120,34 @@ inline bool isCloseStrike(uint8_t d) {
   return d != DIST_UNKNOWN && d <= CLEAR_KM;
 }
 
-inline void addStrike(Stats &S, uint32_t e, uint8_t d, uint32_t now) {
+// Start the 30-30 countdown from a close strike at time t. It never moves back to an older one.
+inline void startCountdown(Stats &S, uint32_t t) {
+  if (S.clearRunning && (int32_t)(t - S.clearFromMs) < 0) return;
+  S.clearRunning = true;
+  S.clearFromMs = t;
+  S.clearDoneShow = false;
+}
+
+// One more strike at time t towards the five of SHELTER. Call in time order.
+inline void nearStrike(Stats &S, bool known, uint32_t t) {
+  if (S.nearCount < ALERT_SHELTER_N) S.nearCount++;
+  for (int i = S.nearCount - 1; i > 0; --i) {
+    S.nearMs[i] = S.nearMs[i - 1];
+    S.nearKnown[i] = S.nearKnown[i - 1];
+  }
+  S.nearMs[0] = t;
+  S.nearKnown[0] = known;
+}
+
+// The alert side of one strike at time t: the five-strike list and the countdown. Call in time order.
+inline void alertStrike(Stats &S, uint8_t d, uint32_t t) {
+  if (d == DIST_OOR) return;  // unknown counts towards the five, but cannot start the distance countdown
+  nearStrike(S, d != DIST_UNKNOWN, t);
+  if (isCloseStrike(d)) startCountdown(S, t);
+}
+
+// confirmed = false (confirm_gate.h): shown in the history and as ACTIVITY, but no part of SHELTER.
+inline void addStrike(Stats &S, uint32_t e, uint8_t d, uint32_t now, bool confirmed = true) {
   S.strikeCount++;
   S.lastEnergy = e;
   S.lastDist = d;
@@ -136,20 +163,7 @@ inline void addStrike(Stats &S, uint32_t e, uint8_t d, uint32_t now) {
   binsAdvance(S, now);
   if (S.binCnt[S.binHead] < 0xFFFF) S.binCnt[S.binHead]++;
 
-  if (d != DIST_OOR) {  // unknown counts towards the five, but cannot start the distance countdown
-    if (S.nearCount < ALERT_SHELTER_N) S.nearCount++;
-    for (int i = S.nearCount - 1; i > 0; --i) {
-      S.nearMs[i] = S.nearMs[i - 1];
-      S.nearKnown[i] = S.nearKnown[i - 1];
-    }
-    S.nearMs[0] = now;
-    S.nearKnown[0] = d != DIST_UNKNOWN;
-    if (isCloseStrike(d)) {
-      S.clearRunning = true;
-      S.clearFromMs = now;
-      S.clearDoneShow = false;
-    }
-  }
+  if (confirmed) alertStrike(S, d, now);
 }
 
 // Returns true once, on expiry of the countdown.

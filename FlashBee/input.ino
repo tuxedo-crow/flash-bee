@@ -8,7 +8,8 @@
 //   - while held: 3 s (LONG_PRESS_MS) within HOLD_SLOP_PX of the start -> long press. A press that
 //     started on the Records RESET button is a records-reset hold, anywhere else a demo toggle.
 //     It fires once and marks the press consumed: the release is then neither tap nor swipe.
-//   - on release: < TAP_MAX_MS and < TAP_SLOP_PX travel -> tap (timestamp = finger down);
+//   - on release: < TAP_MAX_MS (F2B_PRESS_MAX_MS while flash-to-bang waits for the thunder) and < TAP_SLOP_PX travel
+//     -> tap (timestamp = finger down);
 //     horizontal travel >= SWIPE_MIN_PX, |dx| >= 2|dy|, < SWIPE_MAX_MS -> swipe; else ignored.
 //   - a press that finds the screen off only wakes it: it is consumed at once (no tap, swipe or hold).
 // Events go into a small queue; handleTouch() runs them from loop().
@@ -20,6 +21,7 @@ const char* pageName(Page p) {
     case PAGE_F2B:      return "FLASH-TO-BANG";
     case PAGE_RECORDS:  return "RECORDS";
     case PAGE_SETTINGS: return "SETTINGS";
+    case PAGE_SIGNAL:   return "SIGNAL";
     case PAGE_NERD:     return "NERD";
     default:            return "?";
   }
@@ -68,6 +70,9 @@ bool readTouchXY(int16_t &x, int16_t &y) {
   }
   return true;
 }
+
+// A longer thunder press used to be ignored, and the measurement was lost.
+static uint32_t tapMaxMs() { return curPage == PAGE_F2B && f2b.state == F2B_TIMING ? F2B_PRESS_MAX_MS : TAP_MAX_MS; }
 
 void touchPoll() {
   uint32_t now = millis();
@@ -126,16 +131,16 @@ void touchPoll() {
     uint32_t dur = ts.lastLowMs - ts.downMs;
     if (ts.consumed) {
       if (ts.wake) LOG.printf("[TOUCH] up (wake only, %lu ms)\n", (unsigned long)dur);
-      else         LOG.printf("[TOUCH] up (long press, %lu ms)\n", (unsigned long)dur);
+      else         LOG.printf("[TOUCH] up (already handled, %lu ms)\n", (unsigned long)dur);
       return;
     }
     if (!ts.havePos) {                             // no coordinates read: only a tap is possible
-      if (dur < TAP_MAX_MS) pushEvent(EV_TAP, -1, -1, ts.downMs);
+      if (dur < tapMaxMs()) pushEvent(EV_TAP, -1, -1, ts.downMs);
       else LOG.printf("[TOUCH] up (held %lu ms, no position) ignored\n", (unsigned long)dur);
       return;
     }
     int32_t dx = ts.x1 - ts.x0, dy = ts.y1 - ts.y0;
-    if (dur < TAP_MAX_MS && ts.maxTravel2 < (int32_t)TAP_SLOP_PX * TAP_SLOP_PX) {
+    if (dur < tapMaxMs() && ts.maxTravel2 < (int32_t)TAP_SLOP_PX * TAP_SLOP_PX) {
       pushEvent(EV_TAP, ts.x0, ts.y0, ts.downMs);
     } else if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy) && dur < SWIPE_MAX_MS) {
       pushEvent(dx < 0 ? EV_SWIPE_LEFT : EV_SWIPE_RIGHT, ts.x0, ts.y0, ts.downMs);
@@ -160,7 +165,7 @@ void waitSampling(uint32_t ms) {
 // Hold feedback only for a still finger, and a reset hold only while Records is still showing.
 bool holdFeedbackWanted() {
   if (!ts.down || ts.consumed) return false;
-  if (millis() - ts.downMs <= HOLD_FEEDBACK_MS) return false;
+  if (millis() - ts.downMs <= max((uint32_t)HOLD_FEEDBACK_MS, tapMaxMs())) return false;
   if (ts.maxTravel2 > (int32_t)HOLD_SLOP_PX * HOLD_SLOP_PX) return false;
   if (ts.kind == HOLD_RESET && curPage != PAGE_RECORDS) return false;
   return true;
@@ -199,6 +204,7 @@ void dispatchTouch(const TouchEvent &ev) {
         if (curPage == PAGE_F2B) f2bTap(ev.ms);
         else if (curPage == PAGE_SETTINGS) settingsTap(ev.x, ev.y);
         else if (curPage == PAGE_RECORDS) recordsTap(ev.x, ev.y);
+        else if (curPage == PAGE_SIGNAL) { if (sigOn) sigStart(); }
         else if (curPage == PAGE_NERD) nerdTap(ev.x, ev.y);
         break;
       default:

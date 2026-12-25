@@ -41,6 +41,30 @@ static void alerts() {
   for (auto count : s.binCnt) assert(count == 0);
 }
 
+// Which 5-min bin holds a strike, and when it is cleared. A chart of 60 min needs 12 whole bins and the current one.
+static void bins() {
+  for (uint32_t start : {0u, UINT32_MAX - 300000u}) {
+    auto at = [](const Stats& s, int back) { return s.binCnt[(s.binHead + BIN_COUNT - back) % BIN_COUNT]; };
+    Stats s = {};
+    addStrike(s, 1, 20, start);
+    addStrike(s, 1, 20, start + BIN_MS - 1);
+    assert(at(s, 0) == 2);
+    addStrike(s, 1, 20, start + BIN_MS);
+    assert(at(s, 0) == 1 && at(s, 1) == 2);
+    binsAdvance(s, start + BIN_MS * (BIN_COUNT - 1) + BIN_MS - 1);      // the last moment of the oldest bin
+    assert(at(s, BIN_COUNT - 1) == 2 && at(s, BIN_COUNT - 2) == 1);
+    binsAdvance(s, start + BIN_MS * BIN_COUNT);
+    assert(at(s, BIN_COUNT - 1) == 1 && at(s, 0) == 0);                 // the first bin is gone, its slot is empty
+    int sum = 0;
+    for (auto c : s.binCnt) sum += c;
+    assert(sum == 1 && BIN_MS * (BIN_COUNT - 1) >= CHART_MS);
+    uint32_t late = start + 3 * CHART_MS;                               // the first strike after hours of quiet
+    addStrike(s, 1, 20, late);
+    binsAdvance(s, late + 1000);
+    assert(at(s, 0) == 1);
+  }
+}
+
 static void overflowCounts() {
   // Reproduce the C3 bench sequence, including reports that share a timestamp.
   Stats s = {};
@@ -175,9 +199,10 @@ static void compareReference() {
 
 int main() {
   alerts();
+  bins();
   overflowCounts();
   countdownAndWrap();
   trends();
   compareReference();
-  puts("ok: alerts, history overflow, countdown, rollover, trend");
+  puts("ok: alerts, bins, history overflow, countdown, rollover, trend");
 }

@@ -20,22 +20,26 @@ Without reportlab installed, prefix each with `uv run --with reportlab --with pi
 
 The standard build targets a XIAO ESP32-C3 with the sensor on D4/D5 and its IRQ wire on D2. The C6 has compile coverage only. For a microSD adapter, first follow [Solderless wiring](#solderless-wiring-microsd-slot).
 
-On macOS with Homebrew, connect the board with a USB data cable and close other serial monitors. **Disconnect other USB modem devices** because the script selects the first `/dev/cu.usbmodem*` it finds. Run `bash flash.sh c3` from the project folder. Check the build and sensor status at 115200 baud with `status`. Exit the monitor with Ctrl-C.
+On macOS with Homebrew, connect the board with a USB data cable and close other serial monitors. Run `bash flash.sh c3` from the project folder. If more than one `/dev/cu.usbmodem*` device is plugged in, the script stops and lists them: unplug the others, or name the port with `PORT=/dev/cu.usbmodemXXXX bash flash.sh c3`. Check the build and sensor status at 115200 baud with `status`. Exit the monitor with Ctrl-C.
+
+**Flash layout.** `FlashBee/partitions.csv` gives two app slots of 1,966,080 bytes instead of the default 1,310,720, taken from a file system that this firmware does not use. The core picks the file up by itself, in `flash.sh` and in the IDE, on the C3 and the C6. The settings, records and the core dump stay at the same addresses, so the first USB flash with it keeps them. An update over WiFi cannot change the layout.
+
+**A unit with the old layout** (last flashed over USB with slots of 1.25 MB) can take this version over WiFi as it is: the image has about 1,243,000 bytes and the old slot 1,310,720. To give it the new layout, flash it once over USB, with `flash.sh` or by writing the partition table at `0x8000`, `boot_app0.bin` at `0xe000` and the app at `0x10000`. The settings stay.
 
 For an existing unit, use a normal sketch upload with flash erasure disabled. Writing a merged image at address `0x0` can overwrite NVS, including WiFi settings, antenna tuning, strike records and battery history.
 
-The script installs missing tools and libraries. It skips the ESP32 core update when the core is already installed; `bash flash.sh --update [c3|c6]` (or `FLASHBEE_UPDATE=1`) forces it.
+The script installs missing tools and libraries. The firmware is tested on ESP32 core **3.3.10**, and that is the version it installs. An installed core is left alone, with a warning when it is another version; `bash flash.sh --update [c3|c6]` (or `FLASHBEE_UPDATE=1`) replaces it with 3.3.10. Core 4.0.0 was never run on the board. Its builds are larger; they did not fit the 1.25 MB slots of the old partition table on the C6, and were not built again for the 1.88 MB slots.
 
 To use the Arduino IDE instead, follow these steps.
 
-1. In Boards Manager, install **esp32 by Espressif**. Use 3.x if you might use the C6.
+1. In Boards Manager, install **esp32 by Espressif**, version **3.3.10** (the tested one; 4.0.0 is too large for the C6).
 2. Install libraries via Sketch > Include Library > Add .ZIP Library:
    - https://github.com/Seeed-Studio/Seeed_Arduino_RoundDisplay
    - https://github.com/Seeed-Studio/Seeed_GFX
    - PubSubClient (Library Manager, or `arduino-cli lib install PubSubClient`; `flash.sh` installs it)
    - Remove or rename any stock TFT_eSPI library first. Seeed_GFX is a fork of it and they conflict.
 3. Open `FlashBee/FlashBee.ino`.
-4. Board: **XIAO_ESP32C3** (or XIAO_ESP32C6). `driver.h` uses D-pin names, so no board edit is needed.
+4. Board: **XIAO_ESP32C3** (or XIAO_ESP32C6). `driver.h` uses D-pin names, so no board edit is needed. Leave Tools > Partition Scheme as it is: the sketch brings its own (the IDE goes on counting against 1.3 MB; on the C3 "Minimal SPIFFS" shows the right number).
 5. Round Display's onboard switch: ON.
 6. Upload. Serial monitor at 115200.
 
@@ -45,7 +49,7 @@ To use the Arduino IDE instead, follow these steps.
 - Connect D4 to SDA, D5 to SCL, 3V3 to VCC and GND to GND. Connect D2 to IRQ for antenna tuning and interrupt detection. If the IRQ wire is absent, set `USE_IRQ_TUNING` to `0` in `FlashBee/FlashBee.h` before compiling.
 - Battery: on the Round Display's JST 1.25 socket. Only + goes through the slide switch. The switch is in series, so the device must be on to charge.
 - The display charges at about 485 mA. Use a cell of at least 500 mAh, or confirm a 400 mAh cell allows a 0.5 A charge.
-- Battery reading: the Round Display's KE switch (a 2-toggle DIP between the microSD slot and the XIAO header; set both toggles ON) must be ON. ON connects the battery divider to A0/D0 and the backlight control to D6; the digital side frees both pins. It connects a divider (cell voltage / 2) to D0. The percentage comes from a Li-ion discharge table (`battPctFromMv` in `battery.ino`): 100 % at 2100 mV at D0 (4.20 V), 15 % at 1850 mV (3.70 V), 0 % at 1650 mV (3.30 V), linear between the points, after the reading is scaled by `BATT_CAL_PERMILLE` (1031: this C3 read a full cell as 2039 mV). The table is a generic single-cell curve, not measured on this pack. Below 1500 mV or above 2300 mV, or with noisy samples, the screen shows "--".
+- Battery reading: the Round Display's KE switch (a 2-toggle DIP between the microSD slot and the XIAO header; set both toggles ON) must be ON. ON connects the battery divider to A0/D0 and the backlight control to D6; the digital side frees both pins. It connects a divider (cell voltage / 2) to D0. The percentage comes from a Li-ion discharge table (`battPctFromMv` in `battery.ino`): 100 % at 2100 mV at D0 (4.20 V), 15 % at 1850 mV (3.70 V), 0 % at 1800 mV (3.60 V, where the low-battery cutoff switches the device off), linear between the points, after the reading is scaled by `BATT_CAL_PERMILLE` (1031: this C3 read a full cell as 2039 mV). The table is a generic single-cell curve, not measured on this pack. Below 1500 mV or above 2300 mV, or with noisy samples, the screen shows "--".
 - For a screen check, hold a finger still on Main for three seconds. Hold again to stop the demo. Run `status` to check the sensor, calibration and tuning separately.
 
 ### Solderless wiring (microSD slot)
@@ -72,7 +76,7 @@ Parts:
 - 1S LiPo with a JST 1.25 (PicoBlade) plug, up to 26 x 26 x 12 mm (902025 or 102525). Check the polarity against the display's BAT socket before plugging in.
 - 2 x M3 x 10 screws.
 
-Print: front (face down, 55 min), back (31 min), lever (2 min). Print `fit_test` first (8 min): the display must drop into the ring and sit flat under the lip.
+Print: front (face down, 58 min), back (46 min), lever (2 min). Print `fit_test` first (10 min): the display must drop into the ring and sit flat under the lip.
 
 Assembly:
 

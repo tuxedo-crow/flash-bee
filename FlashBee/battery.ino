@@ -1,13 +1,15 @@
 // -- Battery: Round Display A0 divider on D0 (cell voltage / 2) ----------------------
-// Percent comes from a piecewise-linear Li-ion discharge table: 100 % at 2100 mV (4.20 V), 0 % at 1650 mV
-// (3.30 V). The table values are a generic single-cell curve, not measured on this pack. Only valid with the KE switch ON.
+// Percent comes from a piecewise-linear Li-ion discharge table: 100 % at 2100 mV (4.20 V), 0 % at BATT_CUT_MV
+// (3.60 V, where the board switches off). The table values are a generic single-cell curve, not measured on this pack.
+// Only valid with the KE switch ON.
 // Outside 1500-2300 mV, or a noisy (floating) pin, means "no reading" and the screen shows "--".
 // The reading is scaled by BATT_CAL_PERMILLE (calibrated so a full cell reads 100 %).
 
 // Calibrated pin mV -> percent, linear between table points, clamped 0-100.
 int battPctFromMv(uint32_t mv) {
-  static const uint16_t MV[]  = {2100, 2050, 2000, 1950, 1900, 1850, 1800, 1750, 1650};  // pin mV (battery V / 2)
-  static const uint8_t  PCT[] = { 100,   90,   78,   62,   40,   15,    5,    2,    0};
+  static_assert(BATT_CUT_MV < 1850, "the discharge table must end below its last fixed point");
+  static const uint16_t MV[]  = {2100, 2050, 2000, 1950, 1900, 1850, BATT_CUT_MV};  // pin mV (battery V / 2)
+  static const uint8_t  PCT[] = { 100,   90,   78,   62,   40,   15,           0};
   const int N = sizeof(MV) / sizeof(MV[0]);
   if (mv >= MV[0]) return PCT[0];
   if (mv <= MV[N - 1]) return PCT[N - 1];
@@ -66,7 +68,8 @@ void battTick(uint32_t now) {
 }
 
 // -- Low-battery cutoff -----------------------------------------------------------
-// Below BATT_CUT_MV the AS3935 floods strike reports and the board reboot-loops, so the firmware stops first: it closes the
+// Below BATT_CUT_MV the AS3935 gets noisy and gives false strikes, and well below it floods strike reports and the board
+// reboot-loops (battcut.h), so the firmware stops first: it closes the
 // battery log, puts the sensor and the panel to sleep, holds the backlight low and the panel CS high through deep sleep, and
 // wakes every BATT_CUT_CHECK_S. battResumeCheck() (the first thing in setup) reads the battery on those wakes without touching
 // the screen or NVS: still low (also under BATT_MV_MIN) = sleep again, charged (or no cell seen) = the normal boot continues,
@@ -82,6 +85,27 @@ static void battCutHoldPins() {
 #endif
 }
 
+// The last thing on the screen. From here on it is fully dark and nothing is detected, which must not look like the
+// normal screen timeout. The records are saved and the sensor is off before this runs.
+static void battCutNotice() {
+  if (screenOn) { screenDim = false; applyBrightness(); }
+  else screenWake("battery empty");
+  spr.fillSprite(C_BG);
+  spr.drawCircle(CX, CY, 118, C_REDORG);
+  spr.setTextDatum(MC_DATUM);
+  spr.setTextSize(2);
+  spr.setTextColor(C_WHITE, C_BG);
+  spr.drawString("BATTERY EMPTY", CX, 84);
+  spr.setTextColor(0xF800, C_BG);
+  spr.drawString("NOT LISTENING", CX, 112);
+  spr.setTextSize(1);
+  spr.setTextColor(C_GREY, C_BG);
+  spr.drawString("switching off now", CX, 140);
+  spr.drawString("plug in the charger", CX, 154);
+  spr.pushSprite(0, 0);
+  for (int i = 0; i < 50; i++) { esp_task_wdt_reset(); delay(100); }
+}
+
 void battCutoff() {
   uint32_t mv = battLastCell ? battLastCell : battMv;
   LOG.printf("[BATT] cutoff: cell %.2f V below %.2f V - deep sleep, wakes every 10 min to check for a charger\n",
@@ -89,6 +113,7 @@ void battCutoff() {
   battLogNow(millis());
   persistFlush("cutoff");
   if (sensorOk && !sensorLost) maskWrite(0x00, 0x01, 0x01);   // AS3935 PWD = 1 (power down), the other bits stay
+  battCutNotice();
   screenOn = false;
   ledcWrite(BL_PIN, 0);
   tft.writecommand(TFT_CMD_DISPOFF);
@@ -102,19 +127,22 @@ void battCutoff() {
   esp_deep_sleep_start();
 }
 
-// First call in setup(). Not a cutoff wake: clear the marker and return. A cutoff wake: stay asleep while the cell is still low.
+// First call in setup(). A cutoff wake: stay asleep while the cell is still low. Every other boot goes on.
 void battResumeCheck() {
-  if (esp_reset_reason() != ESP_RST_DEEPSLEEP || cutoffMagic != BATT_CUT_MAGIC) { cutoffMagic = 0; return; }
-  analogReadResolution(12);
-  uint32_t raw, avg, spread;
-  battSample(raw, avg, spread);
-  if (battStayCutOff(avg, spread)) {
-    battCutHoldPins();                                        // the pads are still held: set the levels, then hold again
-    sleepDomainsKeep(false);
-    esp_sleep_enable_timer_wakeup(BATT_CUT_CHECK_S * 1000000ULL);
-    esp_deep_sleep_start();
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP && cutoffMagic == BATT_CUT_MAGIC) {
+    analogReadResolution(12);
+    uint32_t raw, avg, spread;
+    battSample(raw, avg, spread);
+    if (battStayCutOff(avg, spread)) {
+      battCutHoldPins();                                      // the pads are still held: set the levels, then hold again
+      sleepDomainsKeep(false);
+      esp_sleep_enable_timer_wakeup(BATT_CUT_CHECK_S * 1000000ULL);
+      esp_deep_sleep_start();
+    }
   }
   cutoffMagic = 0;                                            // charged, or no cell seen (cell taken off, KE off): boot normally
+  // On every boot, not only after a cutoff: a brown-out during a 10 min check resets the chip but keeps the pad holds,
+  // and the board would then run with a dark screen. Harmless on a pad that is not held.
   gpio_hold_dis((gpio_num_t)BL_PIN);
   gpio_hold_dis((gpio_num_t)TFT_CS);
 #if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
@@ -151,8 +179,16 @@ static void blReadChunk(int chunk, BattLogEntry* buf) {
 
 static void blStartInterval(uint32_t now) {
   blStartMs = now; blLastMs = now; blScrMs = 0; blSlp0 = slpUs;
-  blStrikes = blWakes = blTouch = 0; blFlags = 0;
+  blStrikes = blWakes = blTouch = 0; blFlags = 0; blHeld = blNoise = 0;
   blInit = true;
+}
+
+// Highest noise floor and WD, and any noise fault, in the open interval (BattLogEntry.noise).
+static void blNoteNoise() {
+  uint8_t nf = blNoise & 7, wd = blNoise >> 4;
+  if (!sigOn && noiseFloor > nf) nf = noiseFloor;    // the signal check's scan is not the noise floor
+  if (watchdog > wd) wd = watchdog;
+  blNoise = (uint8_t)(nf | (blNoise & 8) | (noiseFault ? 8 : 0) | (wd << 4));
 }
 
 // Close the open interval as one entry (percentages relative to its real length) and start the next.
@@ -171,6 +207,9 @@ static void blWrite(uint32_t now) {
   e.flags = (uint8_t)(blFlags | (cfg.bright & 3) << 6);
   if (!blFirstDone) { e.flags |= BLOG_FL_FIRST; e.extra = bootReason; }
   else e.extra = blTouch > 255 ? 255 : (uint8_t)blTouch;
+  e.held = blHeld;
+  blNoteNoise();
+  e.noise = blNoise;
   blFirstDone = true;
   if (prefsOk) {
     BattLogEntry buf[BLOG_CHUNK];
@@ -199,6 +238,7 @@ void battLogTick(uint32_t now) {
   if (alertStage == ALERT_SHELTER) blFlags |= BLOG_FL_SHELTER;
   if (alertStage == ALERT_ACTIVITY) blFlags |= BLOG_FL_ACTIVITY;
   if (demoActive) blFlags |= BLOG_FL_DEMO;
+  blNoteNoise();
   if (now - blStartMs >= BLOG_INTERVAL_MS && !otaActive) blWrite(now);
 }
 
@@ -227,10 +267,10 @@ void battLogStatus(const char* tag) {
 
 // Every stored entry, oldest first, then one summary per boot. Serial only (a long dump; not for the MQTT log queue).
 void battLogDump() {
-  Serial.setTxTimeoutMs(200);
+  usbDumpBegin();
   BattLogEntry buf[BLOG_CHUNK];
-  int loaded = -1, lines = 0;
-  uint32_t tMin = 0, n = 0, sumScr = 0, sumSlp = 0, sumStr = 0;
+  int loaded = -1;
+  uint32_t tMin = 0, n = 0, sumScr = 0, sumSlp = 0, sumStr = 0, sumHeld = 0;
   int startMv = -1, endMv = -1, curBoot = -1;
   auto cellV = [](int mv) { return 2.0f * (1500 + 4 * mv) / 1000.0f; };
   auto summary = [&]() {
@@ -239,35 +279,35 @@ void battLogDump() {
     if (startMv >= 0) snprintf(a, sizeof(a), "%.2f", cellV(startMv));
     if (endMv >= 0) snprintf(b, sizeof(b), "%.2f", cellV(endMv));
     uint32_t mins = n * (BLOG_INTERVAL_MS / 60000UL);
-    Serial.printf("[BLOG] boot %d: %lu entries = %luh%02lu, cell %sV -> %sV, screen on %lu%%, asleep %lu%%, strikes %lu\n",
+    usbDumpf("[BLOG] boot %d: %lu entries = %luh%02lu, cell %sV -> %sV, screen on %lu%%, asleep %lu%%, strikes %lu, held %lu\n",
                   curBoot, (unsigned long)n, (unsigned long)(mins / 60), (unsigned long)(mins % 60), a, b,
-                  (unsigned long)(sumScr / n), (unsigned long)(sumSlp / n), (unsigned long)sumStr);
+                  (unsigned long)(sumScr / n), (unsigned long)(sumSlp / n), (unsigned long)sumStr, (unsigned long)sumHeld);
   };
   int oldest = (blMeta.head - blMeta.count + BLOG_N) % BLOG_N;
-  if (blMeta.count == 0) Serial.println("[BLOG] empty");
-  for (int i = 0; i < blMeta.count; i++) {
+  if (blMeta.count == 0) usbDumpf("[BLOG] empty\n");
+  for (int i = 0; i < blMeta.count && usbDumpOk; i++) {
     int slot = (oldest + i) % BLOG_N;
     if (slot / BLOG_CHUNK != loaded) { loaded = slot / BLOG_CHUNK; blReadChunk(loaded, buf); }
     const BattLogEntry& e = buf[slot % BLOG_CHUNK];
     bool first = e.flags & BLOG_FL_FIRST;
     if (first || e.boot != curBoot) {
       if (first || curBoot >= 0) summary();
-      n = sumScr = sumSlp = sumStr = 0; startMv = endMv = -1; curBoot = e.boot; tMin = 0;
+      n = sumScr = sumSlp = sumStr = sumHeld = 0; startMv = endMv = -1; curBoot = e.boot; tMin = 0;
     }
     tMin += BLOG_INTERVAL_MS / 60000UL;
-    n++; sumScr += e.scrPct; sumSlp += e.slpPct; sumStr += e.strikes;
+    n++; sumScr += e.scrPct; sumSlp += e.slpPct; sumStr += e.strikes; sumHeld += e.held;
     if (e.mv != 0xFF) { if (startMv < 0) startMv = e.mv; endMv = e.mv; }
     char cell[10] = "--", tail[40];
     if (e.mv != 0xFF) snprintf(cell, sizeof(cell), "%.2fV", cellV(e.mv)); else strcpy(cell, "--");
     if (first) snprintf(tail, sizeof(tail), "NEW BOOT reset=%s", resetName(e.extra));
     else snprintf(tail, sizeof(tail), "touch=%u", e.extra);
-    Serial.printf("[BLOG] %d boot=%u t=+%lum cell=%s scr=%u%% sleep=%u%% strikes=%u wakes=%u %s%s%s%s%s%s bright=%u\n",
-                  i, e.boot, (unsigned long)tMin, cell, e.scrPct, e.slpPct, e.strikes, e.wakes, tail,
+    usbDumpf("[BLOG] %d boot=%u t=+%lum cell=%s scr=%u%% sleep=%u%% strikes=%u held=%u nf=%u wd=%u wakes=%u %s%s%s%s%s%s%s bright=%u\n",
+                  i, e.boot, (unsigned long)tMin, cell, e.scrPct, e.slpPct, e.strikes,
+                  e.held, e.noise & 7, e.noise >> 4, e.wakes, tail,
                   (e.flags & BLOG_FL_WIFI) ? " wifi" : "", (e.flags & BLOG_FL_USB) ? " usb" : "",
                   (e.flags & BLOG_FL_SHELTER) ? " shelter" : "", (e.flags & BLOG_FL_ACTIVITY) ? " activity" : "",
-                  (e.flags & BLOG_FL_DEMO) ? " demo" : "", e.flags >> 6);
-    if (++lines % 4 == 0) esp_task_wdt_reset();
+                  (e.flags & BLOG_FL_DEMO) ? " demo" : "", (e.noise & 8) ? " noisy" : "", e.flags >> 6);
   }
   summary();
-  Serial.setTxTimeoutMs(1);
+  usbDumpEnd();
 }

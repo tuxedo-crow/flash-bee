@@ -24,10 +24,10 @@ static void testCutoffNeedsThreeLowReadingsInARow() {
   const uint32_t low[] = { 1700, 1700, 1700 };
   CHECK(feed(0, low, 2, 20) == 2);
   CHECK(feed(0, low, 3, 20) == BATT_CUT_READS);
-  const uint32_t dip[] = { 1700, 1700, 1730, 1700 };   // one reading at 3.46 V starts the run again
+  const uint32_t dip[] = { 1700, 1700, 1805, 1700 };   // one reading at 3.61 V starts the run again
   CHECK(feed(0, dip, 4, 20) == 1);
-  CHECK(battCutRunsNext(2, 1725, 20) == 0);      // exactly 3.45 V is not below it
-  CHECK(battCutRunsNext(2, 1724, 20) == 3);
+  CHECK(battCutRunsNext(2, 1800, 20) == 0);      // exactly 3.60 V is not below it
+  CHECK(battCutRunsNext(2, 1799, 20) == 3);
   CHECK(battCutRunsNext(255, 1700, 20) == 255);  // no wrap
 }
 
@@ -37,7 +37,7 @@ static void testNoBatteryNeverCutsOff() {
   CHECK(battCutRunsNext(2, 2400, 20) == 0);      // above the range
 }
 
-// The defect found in the review of PR #29: a cell that has fallen below 3.00 V (BATT_MV_MIN) reads as "no battery".
+// A defect this guards against: a cell that has fallen below 3.00 V (BATT_MV_MIN) reads as "no battery".
 static void testCellBelowDisplayRangeStillCutsOff() {
   const uint32_t sag[] = { 1700, 1600, 1450 };   // 3.40, 3.20, 2.90 V: a weak cell under load
   CHECK(feed(0, sag, 3, 20) == BATT_CUT_READS);
@@ -47,9 +47,9 @@ static void testCellBelowDisplayRangeStillCutsOff() {
 
 static void testResumeHysteresis() {
   CHECK(battStayCutOff(1700, 20));               // still at the cutoff voltage
-  CHECK(battStayCutOff(1725, 20));               // 3.45 V .. 3.75 V: above the cutoff, below the resume point
-  CHECK(battStayCutOff(1874, 20));
-  CHECK(!battStayCutOff(1875, 20));              // 3.75 V: a charger is on it, boot
+  CHECK(battStayCutOff(1800, 20));               // 3.60 V .. 3.80 V: above the cutoff, below the resume point
+  CHECK(battStayCutOff(1899, 20));
+  CHECK(!battStayCutOff(1900, 20));              // 3.80 V: a charger is on it, boot
   CHECK(!battStayCutOff(2100, 20));
 }
 

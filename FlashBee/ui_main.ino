@@ -43,7 +43,7 @@ void drawPageTitle(const char *title, uint16_t col, uint8_t size) {
   spr.drawString(title, CX, size >= 2 ? 20 : 22);
 }
 
-// Page indicator: 6 dots at y=226, 10 px apart (x 95..145), current one bigger and gold.
+// Page indicator: 7 dots at y=226, 10 px apart (x 90..150), current one bigger and gold.
 void drawPageDots() {
   int x = CX - (PAGE_COUNT - 1) * 5;
   for (int i = 0; i < PAGE_COUNT; i++, x += 10) {
@@ -57,12 +57,18 @@ void drawHoldOverlay(TFT_eSPI &g) {
   uint32_t held = millis() - ts.downMs;
   int fill = (int)(min(held, (uint32_t)LONG_PRESS_MS) * 124UL / LONG_PRESS_MS);
   bool reset = ts.kind == HOLD_RESET;
-  uint16_t col = reset ? C_REDORG : (demoActive ? C_GOLD : C_DEMO);
+  bool no = !reset && demoBlocked();       // say why nothing will happen: no bar to fill
+  uint16_t col = reset || no ? C_REDORG : (demoActive ? C_GOLD : C_DEMO);
   g.fillRoundRect(46, 164, 148, 38, 5, C_BG);
   g.drawRoundRect(46, 164, 148, 38, 5, col);
   g.setTextDatum(MC_DATUM);
   g.setTextColor(C_WHITE, C_BG);
   g.setTextSize(1);
+  if (no) {
+    g.drawString("NO DEMO NOW:", CX, 177);
+    g.drawString(sensorLost ? "SENSOR LOST" : "REAL ALERT IS ON", CX, 189);
+    return;
+  }
   g.drawString(reset ? "HOLD: RESET RECORDS" : (demoActive ? "HOLD: DEMO OFF" : "HOLD: DEMO ON"), CX, 176);
   g.drawRect(58, 188, 124, 8, C_GREY);
   g.fillRect(58, 188, fill, 8, col);
@@ -212,8 +218,11 @@ void drawShelterBanner(uint32_t now) {
 }
 
 // Label under the ticker / banner (y=212..219). One slot, by priority: the 30-30 countdown, the reason
-// for SHELTER, ACTIVITY, ALL CLEAR (60 s), then the plain caption. "ALL CLEAR IN 23:41" = 108 px (x 66..174);
-// at y=220 the screen is visible for x 54..186.
+// for SHELTER, why strikes are only ACTIVITY (unconfirmed, confirm_gate.h: "NEEDS ANOTHER STRIKE" = 20 chars =
+// 120 px, x 60..180), NOT CLEAR (60 s), ACTIVITY, ALL CLEAR (60 s), then the plain caption. "ALL CLEAR IN 23:41" = 108 px (x 66..174);
+// at y=220 the screen is visible for x 54..186. In a noise fault strikes are held back (noise_gate.h), so the page
+// says so instead of looking safe: "TOO NOISY: ALERTS OFF" = 21 chars = 126 px (x 57..183). Same for `mute on`, and for a
+// countdown that ended with a gap in it (clear_gate.h).
 void drawAlertLabel(const Stats &S, uint32_t now) {
   char lb[28];
   uint16_t lc = C_GREY;
@@ -221,12 +230,25 @@ void drawAlertLabel(const Stats &S, uint32_t now) {
   if (S.clearRunning) {
     uint32_t el = now - S.clearFromMs;
     uint32_t left = el >= CLEAR_MS ? 0 : (CLEAR_MS - el + 999) / 1000;   // round up: starts at 30:00
-    snprintf(lb, sizeof(lb), "ALL CLEAR IN %02lu:%02lu", (unsigned long)(left / 60), (unsigned long)(left % 60));
+    const char* what = !demoActive && clearHadGap(blindWatch, S) ? "SENSOR GAP," : "ALL CLEAR IN";   // a gap: it cannot end in ALL CLEAR
+    snprintf(lb, sizeof(lb), "%s %02lu:%02lu", what, (unsigned long)(left / 60), (unsigned long)(left % 60));
     lc = demoActive ? C_DEMO : C_REDORG;
   } else if (alertStage == ALERT_SHELTER) {
     const HistSummary &hs = histSummary(S, now);
     snprintf(lb, sizeof(lb), "%d%s STRIKES IN 15 MIN", hs.nearN, hs.capped ? "+" : "");
     lc = demoActive ? C_DEMO : C_REDORG;
+  } else if (!demoActive && sensorMuted) {
+    snprintf(lb, sizeof(lb), "MUTED: ALERTS OFF");
+    lc = 0xF800;
+  } else if (!demoActive && !sensorLost && strikeHeld(noiseFault, PROFILES[profEff].freeze)) {
+    snprintf(lb, sizeof(lb), "TOO NOISY: ALERTS OFF");
+    lc = 0xF800;
+  } else if (!demoActive && cgate.n) {
+    snprintf(lb, sizeof(lb), "NEEDS ANOTHER STRIKE");
+    lc = C_ORANGE;
+  } else if (showClearGap()) {
+    snprintf(lb, sizeof(lb), "NOT CLEAR: SENSOR GAP");
+    lc = C_ORANGE;
   } else if (alertStage == ALERT_ACTIVITY) {
     snprintf(lb, sizeof(lb), "ACTIVITY");
     lc = demoActive ? C_DEMO : C_ORANGE;
@@ -246,7 +268,19 @@ void drawAlertFooter(const Stats &S, uint32_t now) {
 }
 
 // -- Main page -----------------------------------------------------------
-void drawMain(uint32_t now) {
+// Ring-only frames clear just the disc the rings move in. The gauge, border and labels outside it stay in the sprite.
+static void clearRingDisc() {
+  uint16_t* img = (uint16_t*)spr.getPointer();
+  if (!img) return;
+  for (int dy = -RING_CLEAR_R; dy <= RING_CLEAR_R && CY + dy < (int)sprH; dy++) {
+    int half = isqrtFloor(RING_CLEAR_R * RING_CLEAR_R - dy * dy);
+    memset(img + (CY + dy) * 240 + CX - half, 0, (2 * half + 1) * sizeof(uint16_t));   // C_BG is 0
+  }
+}
+
+// ringsOnly: the sprite still holds the last full frame and only the rings moved. Anything that changes with time is
+// worked out on full frames and repeated as it was in between, so text that crosses the disc edge is redrawn in place.
+void drawMain(uint32_t now, bool ringsOnly) {
   if (!sensorOk && !demoActive) { drawNotFound(); return; }
   if (sensorLost && !demoActive) { drawSensorLost(); return; }
 
@@ -255,12 +289,16 @@ void drawMain(uint32_t now) {
                 ? constrain(S.lastEnergy / 2097151.0f, 0, 1)
                 : 0;
 
-  // Energy gauge arc
-  drawGaugeArc(spr, energyColor(S.lastEnergy), pct);
-  drawGaugeTicks(spr, 10);
+  if (ringsOnly) {
+    clearRingDisc();
+  } else {
+    // Energy gauge arc
+    drawGaugeArc(spr, energyColor(S.lastEnergy), pct);
+    drawGaugeTicks(spr, 10);
 
-  drawBorder();
-  if (alertStage == ALERT_SHELTER) drawAlertBorder(now);
+    drawBorder();
+    if (alertStage == ALERT_SHELTER) drawAlertBorder(now);
+  }
 
   // Inner guide rings
   spr.drawCircle(CX, CY, 90, C_DIM);
@@ -287,12 +325,13 @@ void drawMain(uint32_t now) {
   spr.setTextDatum(TC_DATUM);
   spr.setTextColor(demoActive ? C_DEMO : C_GREY, C_BG);
   spr.setTextSize(1);
-  spr.drawString(demoActive ? "DEMO - NOT REAL" : "LIGHTNING DETECTOR", CX, 16);
+  if (!ringsOnly) spr.drawString(demoActive ? "DEMO - NOT REAL" : "LIGHTNING DETECTOR", CX, 16);
 
   // Tune line + profile: "NF2 WD2 SR2 STAT" = 16 chars, 96 px (x 72..168). At y=27 the arc's inner
   // edge leaves about 102 px. Profile tag: STAT / PORT / CHAS (STORMCHASE, red-orange so it is hard to forget);
   // the tag turns orange when set gain / set mnl overrides the profile.
-  // While the noise fault holds, the line is a red ENV TOO NOISY (13 chars = 78 px) instead.
+  // While the noise fault holds, the line is a red ENV TOO NOISY (13 chars = 78 px) instead, and MUTED while `mute` is
+  // on: the label at the bottom has no room for it during SHELTER.
   char tb[24];
   snprintf(tb, sizeof(tb), "NF%u WD%u SR%u ", noiseFloor, watchdog, spikeRej);
   static const char* const PTAG[PROF_COUNT] = { "STAT", "PORT", "CHAS" };
@@ -301,10 +340,10 @@ void drawMain(uint32_t now) {
   int tx = CX - tw / 2;
   spr.setTextDatum(TL_DATUM);
   spr.setTextSize(1);
-  if (noiseFault) {
+  if (noiseFault || (sensorMuted && !demoActive)) {
     spr.setTextColor(0xF800, C_BG);
     spr.setTextDatum(TC_DATUM);
-    spr.drawString("ENV TOO NOISY", CX, 27);
+    spr.drawString(noiseFault ? "ENV TOO NOISY" : "MUTED", CX, 27);
     spr.setTextDatum(TL_DATUM);
   } else {
     spr.setTextColor(C_DIM, C_BG);
@@ -315,19 +354,22 @@ void drawMain(uint32_t now) {
 
   // Strike age + strikes in the last 15 min (y=40..48; chord at r=104 is +-66 px there).
   // Single-argument setTextColor = transparent background, so the r=90 guide ring is not cut.
-  const HistSummary &hs = histSummary(S, now);
-  int winN = hs.rangeN;
-  bool winCapped = hs.capped;
-  Trend trend = hs.trend;
-  bool stale = (S.strikeCount > 0) && (now - S.lastStrikeMs > STALE_MS);
-  uint16_t distCol = stale ? C_DIM : C_GOLD;     // an old reading must not look current
-  if (S.strikeCount > 0) {
+  static Trend trend = TREND_NONE;
+  static bool stale = false;
+  static char lb[48] = "";
+  if (!ringsOnly) {
+    const HistSummary &hs = histSummary(S, now);
+    trend = hs.trend;
+    stale = (S.strikeCount > 0) && (now - S.lastStrikeMs > STALE_MS);
     unsigned long age = (now - S.lastStrikeMs) / 1000UL;
-    char ab[20], lb[48];
+    char ab[20];
     if (age < 60)        snprintf(ab, sizeof(ab), "%lus ago", age);
     else if (age < 3600) snprintf(ab, sizeof(ab), "%lum ago", age / 60);
     else                 snprintf(ab, sizeof(ab), "%luh %02lum ago", age / 3600, (age % 3600) / 60);
-    snprintf(lb, sizeof(lb), "%s  %d%s in 15m", ab, winN, winCapped ? "+" : "");
+    snprintf(lb, sizeof(lb), "%s  %d%s in 15m", ab, hs.rangeN, hs.capped ? "+" : "");
+  }
+  uint16_t distCol = stale ? C_DIM : C_GOLD;     // an old reading must not look current
+  if (S.strikeCount > 0) {
     spr.setTextDatum(TC_DATUM);
     spr.setTextColor(C_GREY);
     spr.setTextSize(1);
@@ -424,14 +466,14 @@ void drawMain(uint32_t now) {
   if (alertStage == ALERT_SHELTER) {
     drawShelterBanner(now);
   } else {
-    int bax = 32, bay = 176, baw = 176, bah = 30;
+    int bax = 32, bay = 176, baw = 176, bah = 30;   // the box; the 20 bars start one slot in, clear of the round edge
     int bw = baw / MAX_TICKS - 1;
     spr.drawRoundRect(bax - 2, bay - 2, baw + 4, bah + 6, 4, C_DIM);
     for (int i = 0; i < S.tickCount; i++) {
       int idx = (S.tickHead - S.tickCount + i + MAX_TICKS) % MAX_TICKS;
       float bpct = constrain(S.tickEnergy[idx] / 2097151.0f, 0, 1);
       int bh = max(2, (int)(bpct * bah));
-      int bx = bax + i * (bw + 1);
+      int bx = bax + (i + 1) * (bw + 1);
       int by = bay + bah - bh;
       uint16_t bc = (i == S.tickCount - 1)
                       ? C_GOLD
@@ -440,7 +482,7 @@ void drawMain(uint32_t now) {
     }
   }
 
-  drawAlertLabel(S, now);
+  if (!ringsOnly) drawAlertLabel(S, now);
 }
 
 // SHELTER on every non-Main page: border blink plus a small label at y=9..16 (above the titles, which start at y=20;
@@ -463,11 +505,12 @@ void drawUIFrame(uint32_t now) {                 // render the current page into
   }
   spr.fillSprite(C_BG);
   switch (curPage) {
-    case PAGE_MAIN:     drawMain(now); break;
+    case PAGE_MAIN:     drawMain(now, false); break;
     case PAGE_CHART:    drawChart(); break;
     case PAGE_F2B:      drawF2B(); break;
     case PAGE_RECORDS:  drawRecords(); break;
     case PAGE_SETTINGS: drawSettings(); break;
+    case PAGE_SIGNAL:   drawSignal(); break;
     case PAGE_NERD:     drawNerd(); break;
     default:            break;
   }
@@ -477,34 +520,51 @@ void drawUIFrame(uint32_t now) {                 // render the current page into
 }
 
 // Frame pacing. Main animates (rings, blink, border): a frame is due every MAIN_FRAME_MS (about 30 fps, the rings move
-// about 1 px per frame). The whole sprite is rendered each frame, but only the box around the old and new rings is
-// pushed, except for a full push (about 23 ms) every MAIN_FULL_MS and at once on a touch, page change, uiDirty, SHELTER
-// blink phase change, hold overlay or splash. Outside the box (top label, tune line, alert label, SHELTER border, gauge
-// arc) the panel can be MAIN_FULL_MS old; the box content is always current. Every other page is static apart
-// from clocks, countdowns and the 1 Hz SHELTER blink: it redraws at least every UI_STATIC_MS as the safety net, and
-// always pushes whole. Both redraw at once when `uiDirty` is set (touch event, strike, alert change, screen wake), while
-// a finger is down (hold overlay), and when the page just changed.
+// about 1 px per frame). Most frames are ring-only: they redraw the disc the rings move in and push just the pixels the
+// rings changed. A full redraw and push (about 23 ms on the bus) follows every MAIN_FULL_MS and at once on a touch, page
+// change, uiDirty, SHELTER blink phase change, hold overlay or splash, so everything except the rings can be MAIN_FULL_MS
+// old on the panel. Every other page is static apart from clocks, countdowns and the 1 Hz SHELTER blink: it redraws at
+// least every UI_STATIC_MS as the safety net, and always pushes whole. Both redraw at once when `uiDirty` is set (touch
+// event, strike, alert change, screen wake), while a finger is down (hold overlay), and when the page just changed.
 #define UI_STATIC_MS 250UL
 
 // Pages that move every frame: Main (rings), and Flash-to-bang while it times (the tenths must not skip). Both run
-// on the MAIN_FRAME_MS grid; only Main uses the ring-box push, the timer page pushes whole frames (about 28 ms).
+// on the MAIN_FRAME_MS grid; only Main uses the ring-only push, the timer page pushes whole frames (about 28 ms).
 bool uiAnimating() {
   return (curPage == PAGE_MAIN && (demoActive || (sensorOk && !sensorLost)))
       || (curPage == PAGE_F2B && f2b.state == F2B_TIMING);
 }
 
-// Stream one rectangular window in panel byte order. Include the preceding frame's outer ring so
-// contracting rings never leave trails. Full refreshes still cover everything outside this box.
-static void pushRingBox(int radius) {
+// Send one part of the sprite as a panel window. Call between startWrite and endWrite, with byte swapping off.
+static void pushWindow(const uint16_t* img, int x, int y, int w, int h) {
+  tft.setAddrWindow(x, y, w, h);
+  for (int row = y; row < y + h; row++) tft.pushPixels(img + row * 240 + x, w);
+}
+
+// Push only what the two rings changed: their old and new positions (display_timing.h). A ring that restarted at the
+// rim jumps from the centre, so that frame sends the whole box around the disc.
+static void pushRings(const int prev[2], const int cur[2]) {
   const uint16_t* img = (const uint16_t*)spr.getPointer();
-  int x = CX - radius, y = CY - radius, w = radius * 2 + 1;
-  int h = min(w, (int)sprH - y);
-  if (!img || h <= 0) return;
+  if (!img) return;
   bool swap = tft.getSwapBytes();
   tft.setSwapBytes(false);
   tft.startWrite();
-  tft.setAddrWindow(x, y, w, h);
-  for (int row = y; row < y + h; row++) tft.pushPixels(img + row * 240 + x, w);
+  if (cur[0] > prev[0] || cur[1] > prev[1]) {
+    pushWindow(img, CX - RING_CLEAR_R, CY - RING_CLEAR_R, 2 * RING_CLEAR_R + 1, 2 * RING_CLEAR_R + 1);
+  } else {
+    for (int i = 0; i < 2; i++) {
+      RingAnnulus a = ringAnnulus(prev[i], cur[i]);
+      for (int dy = -a.out; dy <= a.out; dy += RING_BAND) {
+        int dy1 = min(dy + RING_BAND - 1, a.out);
+        RingSpan s = ringSpan(a, dy, dy1);
+        int h = dy1 - dy + 1;
+        if (s.half < 0) continue;
+        if (s.hole == 0) { pushWindow(img, CX - s.half, CY + dy, 2 * s.half + 1, h); continue; }
+        pushWindow(img, CX - s.half, CY + dy, s.half - s.hole + 1, h);
+        pushWindow(img, CX + s.hole, CY + dy, s.half - s.hole + 1, h);
+      }
+    }
+  }
   tft.endWrite();
   tft.setSwapBytes(swap);
 }
@@ -523,7 +583,7 @@ void drawUI() {
     strikeFlash.advance(millis());
     uiDirty = true;                     // restore the entire page, including the parts outside the rings
   }
-  static int lastRadius = 0;
+  static int lastR[2] = { 0, 0 };
   static uint32_t lastDrawMs = 0;
   static uint32_t lastFullMs = 0;
   static int8_t lastPage = -1;
@@ -550,7 +610,9 @@ void drawUI() {
   lastLive = live;
   uiNextFrameMs = anim ? mainDueMs : now + MAIN_FRAME_MS;
   uint32_t t0 = micros();
-  drawUIFrame(now);
+  if (full) drawUIFrame(now);
+  else      drawMain(now, true);
+  int curR[2] = { ringRadius(ringPhase(now, 0)), ringRadius(ringPhase(now, 1)) };
   uint32_t t1 = micros();
   CRUMB(CS_PUSH);
   if (full) {
@@ -559,10 +621,10 @@ void drawUI() {
     lastFullPhase = phase;
     healthFull++;
   } else {
-    pushRingBox(ringBoxRadius(lastRadius, outerRadius(now)));
+    pushRings(lastR, curR);
     healthBox++;
   }
-  lastRadius = outerRadius(now);
+  lastR[0] = curR[0]; lastR[1] = curR[1];
   uint32_t t2 = micros();
   healthDrawUs += t1 - t0;
   healthPushUs += t2 - t1;

@@ -6,6 +6,10 @@
 #include "storm.h"
 #include "display_timing.h"
 #include "flash_to_bang.h"
+#include "noise_decay.h"
+#include "noise_gate.h"
+#include "confirm_gate.h"
+#include "signal_check.h"
 
 // Build stamp: flash.sh (stamp.sh) writes build_stamp.h with BUILD_GIT and BUILD_DATE. A plain Arduino IDE build
 // has no such file and falls back to "nogit" plus the compiler's local date and time.
@@ -47,10 +51,10 @@
 #define TUN_CAP_DEFAULT 0       // 0-15, 8 pF steps
 
 #define SENSE_RECOVER_INTERVAL 15000UL   // quiet time before lowering WD/SREJ
-#define NF_DECAY_INTERVAL      60000UL   // quiet time before lowering noise floor
 #define NF_MIN 1
 #define NF_DEFAULT 2                     // noise floor after init and after "reset filters"
 #define NF_MAX 7                         // INT_NH at this floor = the environment is too noisy to trust
+#define NF_STALE_MS            100UL     // INT_NH this soon after a raise to NF_MAX may belong to the old floor (one pass and the 2 ms wait)
 #define NF_RAISE_INTERVAL      2000UL    // min time between noise-floor raises (INT_NH stays asserted)
 
 #define NVS_MIN_INTERVAL_MS 10000UL      // deferred flush: at most one NVS write burst per 10 s
@@ -112,6 +116,8 @@
 #define BL_PIN           D6            // TFT_BL, active HIGH
 #define BL_PWM_HZ        5000
 #define BL_PWM_BITS      8
+#define SCREEN_OFF_GLOW  200           // duty behind the sleeping panel (storage.ino)
+#define QUIET_DUTY_MIN   160           // lowest duty at which the AS3935 stays quiet (measured on one unit, noisy below about 150)
 #define BATT_PIN         D0            // Round Display A0 divider (cell voltage / 2), switch must be ON
 static_assert(IRQ_PIN != BATT_PIN, "AS3935 IRQ must not share the battery pin");
 #define BATT_LOG_MS      60000UL
@@ -191,15 +197,15 @@ struct Crumb {
 // with a flat battery can still be read afterwards. Stored as BLOG_N / BLOG_CHUNK blobs (keys bl0..bl11) plus "blm".
 #define BLOG_INTERVAL_MS 600000UL       // one entry per 10 min
 #define BLOG_N           288            // ring size: 48 h
-#define BLOG_CHUNK       24             // entries per NVS blob (24 x 8 = 192 bytes), so 12 keys bl0..bl11
-#define BLOG_MAGIC       0xB10600D1UL   // "blm" meta is valid only with this magic
+#define BLOG_CHUNK       24             // entries per NVS blob (24 x 10 = 240 bytes), so 12 keys bl0..bl11
+#define BLOG_MAGIC       0xB10600D2UL   // "blm" meta is valid only with this magic
 #define BLOG_FL_WIFI     0x01           // WiFi associated at any time in the interval
 #define BLOG_FL_USB      0x02           // a USB host (SOF) seen in the interval
 #define BLOG_FL_SHELTER  0x04           // alert SHELTER at any time
 #define BLOG_FL_ACTIVITY 0x08           // alert ACTIVITY at any time
 #define BLOG_FL_DEMO     0x10           // demo on at any time
 #define BLOG_FL_FIRST    0x20           // first entry of this boot (extra = reset reason); bits 7:6 = cfg.bright
-struct BattLogEntry {                   // 8 bytes
+struct BattLogEntry {                   // 10 bytes
   uint8_t boot;                         // bootCount & 0xFF
   uint8_t mv;                           // (battMv - 1500) / 4 clamped 0..254, 0xFF = no reading; pin mV = 1500 + 4 * mv, cell = 2x
   uint8_t scrPct;                       // % of the interval with the screen on
@@ -208,9 +214,11 @@ struct BattLogEntry {                   // 8 bytes
   uint8_t wakes;                        // screen wakes from off, capped 255
   uint8_t flags;                        // BLOG_FL_*, bits 7:6 = cfg.bright
   uint8_t extra;                        // first entry of a boot: esp_reset_reason; else screen wakes by touch (capped)
+  uint8_t held;                         // sensor strikes held back because of noise, capped 255
+  uint8_t noise;                        // bits 2:0 highest noise floor, bit 3 noise fault seen, bits 7:4 highest WD
 };
 struct BattLogMeta { uint16_t head; uint16_t count; uint32_t magic; };   // head = next slot, count = entries stored
-static_assert(sizeof(BattLogEntry) == 8, "BattLogEntry must be 8 bytes");
+static_assert(sizeof(BattLogEntry) == 10, "BattLogEntry must be 10 bytes");
 static_assert(sizeof(BattLogMeta) == 8, "BattLogMeta must be 8 bytes");
 static_assert(BLOG_N % BLOG_CHUNK == 0, "BLOG_N must be a multiple of BLOG_CHUNK");
 
@@ -220,17 +228,19 @@ static_assert(BLOG_N % BLOG_CHUNK == 0, "BLOG_N must be a multiple of BLOG_CHUNK
 #define SENSEV_FL_SCREEN 0x01           // screen on at the event
 #define SENSEV_FL_SLEPT  0x02           // the board light-slept within the 60 s before
 #define SENSEV_FL_MUTED  0x04           // `mute on` was set (counted, but kept out of records and alerts)
+#define SENSEV_FL_HELD   0x08           // INT_L held back: too noisy (kept out of records and alerts)
+#define SENSEV_FL_UNCONF 0x10           // INT_L unconfirmed: waits for a later strike (ACTIVITY only, confirm_gate.h)
 #define SENSEV_SEG_NONE  0xFFFF         // SensEv.segMs: the event did not end a light sleep
 struct SensEv {                         // 24 bytes
   uint32_t upS;                         // uptime in seconds
   uint32_t sinceWakeMs;                 // ms since the end of the last light sleep (SENSEV_NONE = never slept)
   uint32_t sinceRunMs;                  // ms since the current run of sleeps began (the board went to sleep and stayed there)
-  uint32_t energy;                      // INT_L only
+  uint32_t energy;                      // INT_L: energy; 'N': INT_NH in a row collapsed into this entry
   uint16_t battMv;                      // smoothed pin mV at the event, 0 = no reading
   uint8_t reason;                       // 'L' lightning, 'D' disturber, 'N' noise too high
-  uint8_t dist;                         // INT_L: distance code, 0xFF = the strike read failed; else 0xFF
+  uint8_t dist;                         // INT_L: distance code (energy 0 and distance 0: the strike read failed); else 0xFF
   uint8_t flags;                        // SENSEV_FL_*
-  uint8_t pad;
+  uint8_t noise;                        // at the event: bits 2:0 noise floor, bit 3 noise fault, bits 7:4 WD
   uint16_t segMs;                       // the IRQ ended a light sleep: ms the board had been asleep (= time from sleep entry to the
                                         // interrupt); SENSEV_SEG_NONE = the event did not end a sleep
 };
@@ -267,7 +277,7 @@ struct HeapFail {                       // written from the failed-alloc callbac
   uint32_t count, lastSize, lastCaps, lastUpS;
 };
 
-enum Page : uint8_t { PAGE_MAIN, PAGE_CHART, PAGE_F2B, PAGE_RECORDS, PAGE_SETTINGS, PAGE_NERD, PAGE_COUNT };
+enum Page : uint8_t { PAGE_MAIN, PAGE_CHART, PAGE_F2B, PAGE_RECORDS, PAGE_SETTINGS, PAGE_SIGNAL, PAGE_NERD, PAGE_COUNT };
 
 enum TouchEvt : uint8_t { EV_NONE, EV_TAP, EV_SWIPE_LEFT, EV_SWIPE_RIGHT, EV_LONG_PRESS, EV_RESET_HOLD };
 struct TouchEvent { TouchEvt type; int16_t x; int16_t y; uint32_t ms; };
@@ -365,3 +375,6 @@ class LogPrint : public Print {
   bool toRing = false;                       // set while MQTT log publishing is wanted
   uint32_t dropped = 0;
 };
+
+// Long USB-only dumps (console.ino). Declared here because Arduino makes no prototype for a function with `...`.
+void usbDumpf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));

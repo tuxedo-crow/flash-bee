@@ -10,7 +10,8 @@
 //   - CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND isolates every pin in sleep (no output, no input, no pull).
 //     gpio_wakeup_enable() exempts its pin (gpio_sleep_sel_dis), so the wake pins keep their input and the
 //     touch pull-up. The display, backlight and I2C pins are exempted here too, so they keep their levels:
-//     CS stays high (the panel ignores the bus) and the backlight stays driven low.
+//     CS stays high (the panel ignores the bus) and the backlight stays driven low. The PWM does not run in light
+//     sleep, so there is no screen-off glow while `sleep on` (glowTick drops it before the first sleep).
 //   - Light sleep switches the USB-Serial/JTAG pad off (sleep_console_usj_pad_backup_and_disable) and back on
 //     at wake: a computer sees the device unplug on every sleep. So no sleep while a host sends SOF
 //     (usb_serial_jtag_is_connected(); a charger sends none), and a short awake window every 30 s lets a
@@ -212,6 +213,7 @@ void restOrSleep() {
   uint32_t now = millis();
   if (now - usbListenMs >= SLEEP_LISTEN_EVERY_MS) usbListenMs = now;
   if (usb_serial_jtag_is_connected()) usbSeenMs = now;
+  glowTick();
   if (sleepBlocker(now)) {
     CRUMB(CS_REST);
     uint32_t restMs = 50;

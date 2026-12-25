@@ -9,10 +9,12 @@
 #define BATT_MV_MIN      1500          // outside 1500-2300 mV at the pin = no battery reading
 #define BATT_MV_MAX      2300
 #define BATT_SPREAD_MV   200           // samples spread wider than this = floating pin, no reading
-// Low-battery cutoff (battery.ino). Below ~3.4 V the AS3935 reports strike floods and the board reboot-loops, so the
-// firmware switches itself off first and checks for a charger every 10 min.
-#define BATT_CUT_MV      1725          // 3.45 V cell: this many consecutive readings below it start the cutoff
-#define BATT_RESUME_MV   1875          // 3.75 V cell: resume only well above the cutoff (a cell recovers a little once the load is gone; a charger lifts it past this quickly)
+// Low-battery cutoff (battery.ino). The firmware switches itself off and checks for a charger every 10 min. In one
+// battery run the noise the AS3935 sees rose from about 3.62 V down, and all 4 false strikes came at
+// 3.54 V or lower and gave a false SHELTER; below ~3.4 V it is a strike flood and the board reboot-loops. No false
+// alerts matters more than the last hour of a charge.
+#define BATT_CUT_MV      1800          // 3.60 V cell: this many consecutive readings below it start the cutoff
+#define BATT_RESUME_MV   1900          // 3.80 V cell: resume only well above the cutoff (a cell recovers a little once the load is gone; a charger lifts it past this quickly)
 #define BATT_CUT_READS   3             // consecutive battTick readings (BATT_READ_MS = 10 s apart) below BATT_CUT_MV
 // A cell under BATT_MV_MIN (3.00 V) is too low for the screen ("--") but it is still a cell, and the lowest one there is:
 // the cutoff rules count every steady reading down to this floor. 2.40 V cell: lower than a cell that can still run the

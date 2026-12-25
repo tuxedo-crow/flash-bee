@@ -15,6 +15,7 @@ static void profileLoadKnobs() {
   cfg.indoor = 0;                                   // OUTDOOR in every profile
   cfg.mnl = d.mnl;
   noiseFloor = NF_DEFAULT;
+  nfDecay.reset();
   noiseFault = false;
   watchdog = d.wd;
   spikeRej = d.sr;

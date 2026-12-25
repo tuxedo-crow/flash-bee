@@ -25,10 +25,11 @@
 //   - Units mi/km chosen on the Settings page (USE_MILES = first-boot default); internals and serial in km
 //   - Touch: CHSC6X INT on D7 (LOW while touched) plus I2C coordinates (0x2E) read only while INT is LOW.
 //     One input state machine: tap, swipe left/right, 3 s long press (demo), 3 s hold on the Records RESET button
-//   - Six pages, swipe to move, dots at the bottom: Main, Storm chart (60 min), Flash-to-bang,
-//     Records (NVS, reset by 3 s hold), Settings (profile, units, brightness, screen-off), Nerd stats.
-//     A real strike jumps to Main; any other page returns to Main after 2 min without touch
-//     (neither while flash-to-bang is timing).
+//   - Seven pages, swipe to move, dots at the bottom: Main, Storm chart (60 min), Flash-to-bang,
+//     Records (NVS, reset by 3 s hold), Settings (profile, units, brightness, screen-off), Signal, Nerd stats.
+//     A real strike jumps to Main, but not from the flash-to-bang page while it is timing or the screen is on (the
+//     user is about to tap; that page shows the alert itself). Any other page returns to Main after 2 min without
+//     touch (not while flash-to-bang is timing).
 //   - 30-minute all-clear (NWS 30-30 rule) after strikes at <= 10 mi / 16 km, shown on Main
 //   - Battery % on Main (Round Display A0 divider on D0), brightness by backlight PWM on D6
 //   - Network (net.ino): WiFi, OTA, MQTT, Home Assistant discovery, remote log and commands. Without an SSID
@@ -62,6 +63,8 @@
 #include "esp_rom_sys.h"
 #include "driver.h"
 #include "FlashBee.h"
+#include "clear_gate.h"
+#include "mqtt_guard.h"
 #include <math.h>
 
 // -- Display -------------------------------------------------------------
@@ -76,17 +79,25 @@ HistCache histCacheReal, histCacheDemo;   // histSummary() cache, one slot per S
 Stats *st = &realStats;                // the one the UI and recordStrike use
 bool demoActive = false;
 uint32_t demoStartMs = 0;
-bool sensorOk = false;                 // sensor found at boot: gates every AS3935 read/write
+bool sensorOk = false;                 // sensor found (at boot, or by a later retry): gates every AS3935 read/write
 SensorBus sensorBus = BUS_NONE;        // which bus found the sensor
 bool sensorLost = false;               // found at boot, then stopped answering (SENSOR_LOST_FAILS failures in a row)
 uint8_t i2cFails = 0;                  // consecutive failed transfers, reset by any success
 uint32_t i2cErrTotal = 0;              // every failed transfer since boot (recovery checks that it did not move)
+uint16_t sensorLostN = 0, cfgReinitN = 0;   // since boot: times lost, times the config check had to set the chip up again
 uint32_t sensorRetryMs = 0;            // last recovery attempt
 uint32_t cfgCheckMs = 0;               // last config read-back
 bool faultI2c = false;                 // test console: every sensor read and write fails (RAM only)
 bool noiseFault = false;               // INT_NH while the noise floor is already at NF_MAX
+uint32_t noiseMaxMs = 0;               // last INT_NH at NF_MAX: the fault holds NF_FAULT_HOLD from here (noise_gate.h)
+uint32_t heldStrikes = 0;              // since boot: sensor strikes not used because of the noise fault
+NoiseWake noiseWake = {};              // a dark screen lights once in a long noisy spell (noise_gate.h)
+ConfirmGate cgate;                     // real strikes only: the unconfirmed ones wait here (confirm_gate.h)
+BlindWatch blindWatch;                 // when strikes were last not used: no green ALL CLEAR after such a gap (clear_gate.h)
 AlertStage alertStage = ALERT_IDLE;
 bool screenOn = true;                  // false = backlight off and panel in sleep
+bool screenDim = false;                 // SHELTER with nobody around: backlight at LOW (screenTick)
+uint8_t blGlow = 0;                    // backlight duty behind the sleeping panel, 0 while the screen is on
 uint32_t lastActMs = 0;                // last strike or wake (touch is lastTouchMs): the screen-off timer
 uint32_t filtersMsgUntil = 0;          // "FILTERS RESET" confirmation on the Nerd page
 
@@ -96,6 +107,11 @@ uint8_t spikeRej = 2;
 uint32_t senseLastAdj = 0;
 uint32_t nfLastAdj = 0;
 uint32_t nfLastRaise = 0;
+SignalCheck sig;                       // SIGNAL page: finds the lowest quiet noise floor (signal_check.h)
+bool sigOn = false;                    // the check owns the noise floor now
+uint8_t sigPrev = 0;                   // the reading before this one, to compare two spots (0 = none)
+uint8_t sigFloor0 = 2;                 // the automatic floor before the check: kept when the page is left without a reading
+NoiseDecay nfDecay;                    // when the noise floor may go down again (noise_decay.h)
 uint8_t tunCap = TUN_CAP_DEFAULT;
 uint32_t lcoHz = 0;             // measured antenna frequency (0 = not measured)
 uint8_t tunSaved = 0xFF;        // TUN_CAP loaded from NVS (0xFF = never tuned)
@@ -127,6 +143,7 @@ Preferences prefs;
 bool prefsOk = false;
 uint32_t bootCount = 0, crashCount = 0;   // restart diagnostics (NVS), never cleared by a records reset
 uint8_t lastCrash = 0;                    // esp_reset_reason_t of the last crash, 0 = none
+uint32_t brownCount = 0;                  // brown-out resets (NVS): a fast reboot loop leaves no battlog entry
 Settings cfg = { 0, USE_MILES, 2, 0, 0, SCR_DEFAULT };   // indoor / mnl: live values, set by the profile
 Settings savedCfg = cfg;
 Records rec = {};
@@ -154,6 +171,7 @@ bool conOverflow = false;               // current line too long: drop it up to 
 uint32_t burstLeft = 0;                 // strikes still to inject
 bool sensorMuted = false;               // test console: ignore sensor strikes (RAM only, a reboot clears it)
 uint32_t burstIntervalMs = 0;
+bool usbDumpOk = true;                  // `shot`, `battlog`, `mqtt dump`: false = the computer stopped reading, the rest is skipped
 uint32_t burstNextMs = 0;
 const uint8_t DIST_CODES[15] = {1, 5, 6, 8, 10, 12, 14, 17, 20, 24, 27, 31, 34, 37, 40};   // valid AS3935 km codes (plus DIST_OOR)
 
@@ -210,6 +228,7 @@ uint32_t blScrMs = 0;                  // screen-on ms in the open interval
 uint64_t blSlp0 = 0;                   // slpUs at the interval start
 uint16_t blStrikes = 0, blWakes = 0, blTouch = 0;   // counts in the open interval
 uint8_t blFlags = 0;                   // BLOG_FL_* seen in the open interval
+uint8_t blHeld = 0, blNoise = 0;       // BattLogEntry held / noise for the open interval
 
 // -- Uptime (64-bit, survives the 49.7-day millis wrap) ----------------------
 uint32_t upLast = 0, upHi = 0;
@@ -232,6 +251,7 @@ Profile profEff = PROF_PORTABLE;       // what is applied to the chip
 bool profPending = false;              // AUTO at boot with an SSID: STATION until PROF_BOOT_PENDING_MS without WiFi
 uint32_t profBootMs = 0;
 bool profOverride = false;             // set gain / set mnl changed a knob since the last profile apply
+uint8_t mnlChip = 0;                   // MIN_NUM_LIGH as last written to the chip (mnlNow() is what it should be)
 bool profAssoc = false;                // association state AUTO is tracking, and since when
 uint32_t profAssocSince = 0;
 uint8_t reg3Last = 0;                  // REG0x03 as the last poll read it (reading it clears the interrupt: never read it twice)
@@ -351,6 +371,7 @@ static void i2cNote(bool ok) {
   if (i2cFails < 255) i2cFails++;
   if (i2cFails >= SENSOR_LOST_FAILS && sensorOk && !sensorLost) {
     sensorLost = true;
+    sensorLostN++;
     uiDirty = true;
     sensorRetryMs = millis();
     LOG.println("[I2C] sensor lost");
@@ -470,9 +491,24 @@ void applyGain() {
   maskWrite(0x00, 0x3F, afeValue() & 0x3E);
 }
 
-void applyMnl() {                       // MIN_NUM_LIGH = REG0x02 bits 5:4; bits 7:6 and 3:0 stay
+// MIN_NUM_LIGH (REG0x02 bits 5:4) to use now. While a real alert is on (a strike waits for a second one, ACTIVITY, SHELTER,
+// the countdown, the message after it), the chip reports every strike, whatever the profile or `set mnl` say. With "5 strikes
+// in 15 min" it held back the last close strikes of a storm that thinned out, and the countdown ended in a green ALL CLEAR. It
+// also held back the second strike that the first one waits for.
+uint8_t mnlNow() { return realAlertOn(realStats, cgate, blindWatch, millis()) || clearGreen(blindWatch, realStats) ? 0 : cfg.mnl & 3; }
+
+void applyMnl() {                       // the other bits of REG0x02 stay
   if (!sensorOk) return;
-  maskWrite(0x02, 0x30, (cfg.mnl & 3) << 4);
+  uint8_t m = mnlNow();
+  if (maskWrite(0x02, 0x30, m << 4)) mnlChip = m;
+}
+
+// Every sensor tick: follow the alert. A failed write is tried again at the next tick.
+static void mnlTick() {
+  if (mnlChip == mnlNow()) return;
+  applyMnl();
+  if (mnlChip == mnlNow())
+    LOG.printf("[SET] the sensor reports %s\n", mnlChip ? "as the profile says again" : "every strike while the alert is on");
 }
 
 void applyWatchdogSpike() {
@@ -496,7 +532,9 @@ void desensitize() {
 // Never goes below the datasheet defaults. Does nothing (no write, no log) when both are at min.
 void resensitize() {
   if (PROFILES[profEff].freeze) return;              // STORMCHASE: sensitivity is frozen
-  uint8_t wdMin = PROFILES[profEff].wd, srMin = PROFILES[profEff].sr;   // the profile's values are the floor
+  if (sigOn) return;                                 // noiseFloor is the scan's, not the noise here: hold WD/SR
+  uint8_t wdMin = noiseFilterMin(PROFILES[profEff].wd, noiseFloor, noiseFault);   // the floor: the profile's values,
+  uint8_t srMin = noiseFilterMin(PROFILES[profEff].sr, noiseFloor, noiseFault);   // raised while it is noisy
   bool srHigher = spikeRej > watchdog;
   bool lowerSr;
   if (srHigher && spikeRej > srMin)        lowerSr = true;
@@ -511,12 +549,27 @@ void resensitize() {
   applyWatchdogSpike();
 }
 
+// Disturbers are masked in STATION and PORTABLE, so noise alone must raise WD and SR too (noise_gate.h).
+// Only raises; resensitize() brings them down as the noise falls. Writes nothing when nothing changes.
+void noiseFilterApply() {
+  if (sigOn || PROFILES[profEff].freeze) return;     // the scan moves the floor; STORMCHASE is frozen
+  uint8_t wd = noiseFilterMin(PROFILES[profEff].wd, noiseFloor, noiseFault);
+  uint8_t sr = noiseFilterMin(PROFILES[profEff].sr, noiseFloor, noiseFault);
+  if (wd <= watchdog && sr <= spikeRej) return;
+  if (wd > watchdog) watchdog = wd;
+  if (sr > spikeRej) spikeRej = sr;
+  applyWatchdogSpike();
+  LOG.printf("[TUNE] noise filter: WD %u SR %u (NF %u%s)\n", watchdog, spikeRej, noiseFloor, noiseFault ? ", fault" : "");
+}
+
 void raiseNoiseFloor() {
   if (noiseFloor < NF_MAX) {
     noiseFloor++;
+    nfDecay.raised();
     maskWrite(0x01, 0x70, noiseFloor << 4);
     LOG.print("[NF] Raised to ");
     LOG.println(noiseFloor);
+    noiseFilterApply();
   }
 }
 
@@ -524,13 +577,10 @@ void raiseNoiseFloor() {
 void lowerNoiseFloor() {
   if (noiseFloor > NF_MIN) {
     noiseFloor--;
+    nfDecay.lowered(noiseFloor, NF_DEFAULT, millis());
     maskWrite(0x01, 0x70, noiseFloor << 4);
     LOG.print("[NF] Lowered to ");
     LOG.println(noiseFloor);
-    if (noiseFault && noiseFloor < NF_MAX) {        // the floor fell below its maximum: readings count again
-      noiseFault = false;
-      LOG.println("[NH] noise fault cleared");
-    }
   }
 }
 
@@ -640,13 +690,13 @@ const char* trendText(Trend t) {
 }
 
 // Record one strike (real or demo) and flash the screen.
-void recordStrike(uint32_t e, uint8_t d) {
+void recordStrike(uint32_t e, uint8_t d, bool confirmed) {
   CRUMB_EVT(CE_STRIKE);
   uint32_t now = millis();
   screenWake("strike");                  // before the flash, so the flash is seen
   uiDirty = true;
   bool restart = st->clearRunning;
-  addStrike(*st, e, d, now);
+  addStrike(*st, e, d, now, confirmed);
   const HistSummary &hs = histSummary(*st, now);
   int n = hs.rangeN;
   bool capped = hs.capped;
@@ -667,26 +717,79 @@ void recordStrike(uint32_t e, uint8_t d) {
   LOG.print(" "); LOG.print(n); LOG.print(capped ? "+" : ""); LOG.print(" in 15m");
   if (tr != TREND_NONE) { LOG.print(" "); LOG.print(trendText(tr)); }
   LOG.println();
-  if (isCloseStrike(d))
+  if (confirmed && isCloseStrike(d))
     LOG.printf("%s[CLEAR] %s: 30:00 (strike at %u km)\n", demoActive ? "[DEMO] " : "",
                restart ? "countdown restarted" : "countdown started", d);
   alertUpdate(now);                      // a rise to SHELTER is logged right after the strike line
   strikeFlash.request(millis());
 }
 
-// A real strike (sensor or test console): ends demo, records it, updates records, jumps to Main.
-void onRealStrike(uint32_t e, uint8_t d) {
+// Every used real strike, confirmed or not.
+static void strikeArrived() {
   splashUntil = 0;       // a splash preview must never cover a real strike
   if (blStrikes < 255) blStrikes++;
   if (demoActive) exitDemo("real strike");   // real data wins: record it into realStats
-  recordStrike(e, d);
+}
+
+// screenWasOn: read before recordStrike(), which wakes the screen.
+static void strikeShowMain(bool screenWasOn) {
+  if (curPage == PAGE_MAIN || f2bKeepsPage(f2b.state == F2B_TIMING, curPage == PAGE_F2B, screenWasOn)) return;
+  if (ts.down) ts.consumed = true;           // the press in progress was meant for the old page: a swipe must not leave Main again
+  setPage(PAGE_MAIN, "real strike");
+}
+
+// Count the unconfirmed strikes of the last 15 min: into the alert, records and MQTT, oldest first, with their own times.
+static void promoteUnconfirmed(uint32_t now) {
+  bool close = cgate.closeSeen;
+  uint8_t n = gatePromote(realStats, cgate, now);
+  if (!n) return;
+  LOG.printf("[STRIKE] confirmed: %u earlier strike%s now count%s\n", n, n == 1 ? "" : "s", n == 1 ? "s" : "");
+  if (close && realStats.clearRunning)
+    LOG.printf("[CLEAR] countdown from an earlier strike, %lu s ago\n", (unsigned long)((now - realStats.clearFromMs) / 1000UL));
+  for (uint8_t i = 0; i < n; i++) {
+    const StrikeRec& r = cgate.pend[i];
+    recordsOnStrike(srE(r), srD(r), r.t);
+    mqttQueueStrike(srE(r), srD(r), now - r.t);
+  }
+}
+
+// A confirmed real strike (sensor or test console): ends demo, records it, updates records, shows Main (see strikeShowMain).
+void onRealStrike(uint32_t e, uint8_t d) {
+  strikeArrived();
+  promoteUnconfirmed(millis());
+  bool wasOn = screenOn;
+  recordStrike(e, d, true);
   recordsOnStrike(e, d, realStats.lastStrikeMs);
-  mqttQueueStrike(e, d);                     // real strikes only: the demo never reaches MQTT
-  if (curPage != PAGE_MAIN && f2b.state != F2B_TIMING) setPage(PAGE_MAIN, "real strike");
+  mqttQueueStrike(e, d, 0);                  // real strikes only: the demo never reaches MQTT
+  strikeShowMain(wasOn);
+}
+
+// A sensor strike still waiting for a later one: wakes the screen and shows ACTIVITY. No countdown, record or MQTT strike yet.
+void onUnconfirmedStrike(uint32_t e, uint8_t d) {
+  strikeArrived();
+  bool wasOn = screenOn;
+  recordStrike(e, d, false);
+  gateHold(cgate, e, d, realStats.lastStrikeMs);
+  strikeShowMain(wasOn);
+}
+
+// Strikes are not used now: no sensor, or the unit holds them back.
+bool sensorDeaf() {
+  return !sensorOk || sensorLost || sensorMuted || strikeHeld(noiseFault, PROFILES[profEff].freeze);
+}
+
+// The demo would hide a real SHELTER, a waiting strike or SENSOR LOST for up to 10 min, so it does not start over one.
+// That also covers a hold meant to stop the demo when a real strike ends it first.
+bool demoBlocked() {
+  return !demoActive && (sensorLost || alertCompute(realStats, millis()) != ALERT_IDLE);
 }
 
 // Demo on: fresh empty demoStats, UI switches to it. Real stats are left alone.
 void enterDemo() {
+  if (demoBlocked()) {
+    LOG.printf("[DEMO] not started: %s\n", sensorLost ? "sensor lost" : "a real alert is on");
+    return;
+  }
   memset(&demoStats, 0, sizeof(demoStats));
   histInvalidate(demoStats);
   demoStats.demoKm = random(30, 41);
@@ -728,7 +831,7 @@ void demoTick() {
   float r = random(1000) / 1000.0f;                 // squared: mostly small, some big
   uint32_t e = 5000 + (uint32_t)(r * r * 2090000.0f);   // 20-bit range
   LOG.printf("[DEMO] strike dist=%u energy=%lu\n", d, (unsigned long)e);
-  recordStrike(e, d);
+  recordStrike(e, d, true);
 }
 
 // -- Boot screen (drawn straight to the TFT, before the loop runs) -----------
@@ -802,6 +905,7 @@ uint64_t uptimeMs() {
 bool initSensor(bool tune) {
   uint32_t errs = i2cErrTotal;
   presetDefault();                                   // reset all registers to defaults
+  mnlChip = 0;
 
   applyGain();                                       // AFE gain: OUTDOOR from the profile (or the live override)
   LOG.printf("[AS3935] AFE 0x%02X (%s), profile %s\n", afeValue(), cfg.indoor ? "indoor" : "outdoor", PROFILES[profEff].name);
@@ -821,10 +925,11 @@ bool initSensor(bool tune) {
 #endif
   maskWrite(0x08, 0x0F, tunCap);                     // the saved (or default) cap, also after a sweep
 
-  rcoCalOk = calibrateRCO();                         // after tuning: the RCOs are calibrated against the LCO
+  for (int i = 0; i < 3 && !(rcoCalOk = calibrateRCO()); i++) delay(10);   // after tuning: the RCOs are calibrated against the LCO
 
   const ProfileDef &pd = PROFILES[profEff];          // the current profile decides WD, SR, MASK_DIST (MNL is in cfg.mnl)
   noiseFloor = NF_DEFAULT;
+  nfDecay.reset();
   watchdog = pd.wd;
   spikeRej = pd.sr;
   noiseFault = false;
@@ -836,6 +941,7 @@ bool initSensor(bool tune) {
   senseLastAdj = nfLastAdj = millis();
   nfLastRaise = millis() - NF_RAISE_INTERVAL;        // first raise is allowed immediately
   cfgCheckMs = millis();
+  blindTick(blindWatch, true, millis());             // until now the chip did not have our setup: a gap for ALL CLEAR
   return i2cErrTotal == errs;
 }
 
@@ -843,11 +949,10 @@ bool initSensor(bool tune) {
 void setup() {
   battResumeCheck();             // first: a low-battery cutoff wake goes back to deep sleep here, before the screen, NVS or Serial
   Serial.begin(115200);
-  // Never block the UI on USB logging. With USB plugged into a computer that is not reading the port,
-  // the HWCDC TX buffer fills and each print blocks for tx_timeout_ms (100 ms) x 20 retries = ~2 s.
-  // Use 1 ms, never 0: HWCDC::write (core 3.3.7) counts `tries = tx_timeout_ms` down with `tries--` before
-  // testing `tries == 0`, so 0 wraps to 2^32 and a full buffer spins ~49 days (TASK_WDT reboot). With 1 it
-  // gives up after 1 ms, marks the host as not reading, and later prints are dropped until it reads again.
+  // Keep USB logging short. With USB plugged into a computer that is not reading the port, the HWCDC TX buffer fills and
+  // every write waits 20 x the timeout: about 2 s at the default 100 ms, about 20 ms at 1 ms (core 3.3.10: it goes on for
+  // every write until the host reads again). Never 0: core 3.3.7 counts `tries--` before testing `tries == 0`, so 0 wraps
+  // and a full buffer spins until TASK_WDT reboots the board.
   Serial.setTxTimeoutMs(1);
   tft.init();                    // also drives TFT_BL HIGH and starts Wire for touch
   tft.fillScreen(C_BG);          // rotation is applied after loadPrefs() below
@@ -897,7 +1002,7 @@ void setup() {
   // and called that calibration; it was only a presence check).
   // Probe the soldered D4/D5 bus first, then the microSD-slot bus (sniffer adapter).
   sensorBus = BUS_WIRE;
-  sensorOk = sensorPresent();
+  for (int i = 0; i < 5 && !(sensorOk = sensorPresent()); i++) delay(50);   // one missed ACK is not a missing sensor
   if (!sensorOk) {
 #if USE_IRQ_TUNING
     if (IRQ_PIN == SD_SDA_PIN) LOG.println("[AS3935] microSD-slot bus skipped: D2 carries the IRQ wire");
@@ -937,9 +1042,16 @@ void setup() {
 // INT_NH stays asserted while noisy: rate-limit raises, but keep postponing recovery/decay.
 void onNoiseHigh() {
   // Rate-limit register changes, not warnings. The first alarm *at* 7 is already a fault.
-  if (noiseFloor >= NF_MAX && !noiseFault) {
-    noiseFault = true;
-    LOG.println("[NH] noise fault - readings not trustworthy");
+  if (noiseFloor >= NF_MAX) {
+    // An alarm raised between the REG0x03 read and the new floor is still the old one. Real noise answers again at once.
+    if (millis() - nfLastRaise < NF_STALE_MS) return;    // also in a fault: it must not restart the hold
+    noiseMaxMs = millis();                           // every one restarts the hold
+    if (!noiseFault) {
+      noiseFault = true;
+      uiDirty = true;
+      LOG.println("[NH] noise fault - readings not trustworthy");
+      noiseFilterApply();
+    }
   }
   if (millis() - nfLastRaise >= NF_RAISE_INTERVAL) {
     LOG.println("[NH] Noise floor too high");
@@ -949,6 +1061,68 @@ void onNoiseHigh() {
   }
   senseLastAdj = millis();
   nfLastAdj = millis();
+}
+
+// -- Signal check (SIGNAL page) ----------------------------------------------------
+// noiseFloor always holds what the chip has, so the config check and the status line stay right during the check.
+static_assert(SIG_MIN == NF_MIN && SIG_MAX == NF_MAX && SIG_GOOD_MAX == NF_DEFAULT, "signal_check.h and FlashBee.h differ");
+
+static bool sigStale = false;                        // IRQ was already high when the level changed: that alarm belongs to the old level
+static void sigApply() {
+  if (noiseFloor == sig.level) return;
+  noiseFloor = sig.level;
+  maskWrite(0x01, 0x70, noiseFloor << 4);
+  sigStale = irqWired && digitalRead(IRQ_PIN) == HIGH;
+}
+
+void sigStart() {
+  if (sig.reading()) sigPrev = sig.reading();
+  sig.begin(millis());
+  sigApply();
+  uiDirty = true;
+}
+
+static void sigResult() {
+  static uint8_t logged = 0;
+  uint8_t r = sig.last[0];
+  bool fault = r > NF_MAX;
+  if (fault) noiseMaxMs = millis();
+  if (r != NF_MAX && fault != noiseFault) {          // quiet only at the maximum: leave the fault as it is
+    noiseFault = fault;
+    LOG.println(fault ? "[NH] noise fault - readings not trustworthy" : "[NH] noise fault cleared");
+  }
+  if (sig.reading() != logged) {
+    logged = sig.reading();
+    if (logged) LOG.printf("[SIG] noise level %u of %u: %s\n", logged, SIG_MAX, signalName(signalRate(logged)));
+  }
+  uiDirty = true;
+}
+
+// Every sensor tick: start or stop with the page. On leaving, the automatic floor starts from the reading, not from
+// wherever the scan was.
+static void sigTick() {
+  bool want = curPage == PAGE_SIGNAL && screenOn;
+  if (want && !sigOn) {
+    sigOn = true;
+    sigFloor0 = noiseFloor;
+    sigStart();
+  } else if (!want && sigOn) {
+    sigOn = false;
+    uint8_t r = sig.reading();                       // 0 = left before the third scan (swiped past): keep the old floor
+    if (!r) r = sigFloor0;
+    noiseFloor = r > NF_MAX ? NF_MAX : r > NF_DEFAULT ? r : NF_DEFAULT;
+    maskWrite(0x01, 0x70, noiseFloor << 4);
+    nfDecay.reset();
+    nfLastAdj = nfLastRaise = millis();              // an alarm still pending belongs to the level the check was at
+    LOG.printf("[SIG] end, noise floor %u\n", noiseFloor);
+    if (noiseFault) noiseMaxMs = millis();           // the hold starts again: no INT_NH was timed during the check
+    noiseFilterApply();
+  }
+  if (!sigOn) return;
+  if (noiseFloor != sig.level) { sigFloor0 = noiseFloor; sigStart(); }   // a re-init, profile change or filter reset moved the floor
+  if (i2cFails) sig.hold(millis());
+  else if (sig.tick(millis())) sigResult();
+  sigApply();
 }
 
 void onDisturber() {
@@ -979,14 +1153,22 @@ static void sensorDecay() {
     senseLastAdj = now;
     resensitize();
   }
-  if (now - nfLastAdj > NF_DECAY_INTERVAL) {
+  if (sigOn) return;                                 // the signal check moves the noise floor itself
+  if (noiseFault && noiseHoldDone(millis(), noiseMaxMs)) {
+    noiseFault = false;
+    uiDirty = true;
+    LOG.println("[NH] noise fault cleared");
+  }
+  nfDecay.tick(now);
+  if (now - nfLastAdj > nfDecay.wait(noiseFloor, NF_DEFAULT)) {
     nfLastAdj = now;
     lowerNoiseFloor();
   }
 }
 
-// One AS3935 interrupt into the counters and the ring (every one, muted or not).
-static void sensEvNote(uint8_t reason, uint32_t e, uint8_t d) {
+// One AS3935 interrupt into the counters and the ring (every one, muted or not). extra: more SENSEV_FL_* bits.
+// INT_NH in a row share one entry, so a noisy spell does not push the strikes out of the ring.
+static void sensEvNote(uint8_t reason, uint32_t e, uint8_t d, uint8_t extra = 0) {
   uint32_t now = millis();
   uint32_t sinceWake = lastWakeMs ? now - lastWakeMs : SENSEV_NONE;
   bool slept = lastWakeMs && sinceWake < 60000UL;
@@ -1005,29 +1187,61 @@ static void sensEvNote(uint8_t reason, uint32_t e, uint8_t d) {
   if (sleepCycleOn && !screenOn && !(usbSeenMs && now - usbSeenMs < SLEEP_USB_IDLE_MS)) {   // battery time only, as in sleepCycleTick
     if (reason == 'L') scL[sleepCycleMode]++; else if (reason == 'D') scD[sleepCycleMode]++; else scNH[sleepCycleMode]++;
   }
-  SensEv& r = sevRing[sevTotal % SENSEV_N];
-  sevTotal++;
+  bool again = reason == 'N' && sevTotal && sevRing[(sevTotal - 1) % SENSEV_N].reason == 'N';
+  if (!again) sevTotal++;
+  SensEv& r = sevRing[(sevTotal - 1) % SENSEV_N];
+  uint32_t nhRun = again ? r.energy + 1 : 1;
   r.upS = (uint32_t)(uptimeMs() / 1000ULL);
   r.sinceWakeMs = sinceWake;
   r.sinceRunMs = lastWakeMs ? now - sleepRunMs : SENSEV_NONE;
-  r.energy = reason == 'L' ? e : 0;
+  r.energy = reason == 'L' ? e : reason == 'N' ? nhRun : 0;
   r.battMv = (uint16_t)battMv;
   r.reason = reason;
   r.dist = reason == 'L' ? d : 0xFF;
-  r.flags = (screenOn ? SENSEV_FL_SCREEN : 0) | (slept ? SENSEV_FL_SLEPT : 0) | (sensorMuted ? SENSEV_FL_MUTED : 0);
-  r.pad = 0;
+  r.flags = (screenOn ? SENSEV_FL_SCREEN : 0) | (slept ? SENSEV_FL_SLEPT : 0) | (sensorMuted ? SENSEV_FL_MUTED : 0) | extra;
+  r.noise = (uint8_t)((noiseFloor & 7) | (noiseFault ? 8 : 0) | (watchdog << 4));
   r.segMs = seg;
+}
+
+// One sensor strike, from readInterrupt() or the `fault strike` test: muted, held back because of noise, or used,
+// confirmed or not (confirm_gate.h). Decided before anything wakes the screen.
+void sensorStrike(uint32_t e, uint8_t d) {
+  bool held = !sensorMuted && strikeHeld(noiseFault, PROFILES[profEff].freeze);
+  bool confirmed = gateConfirms(cgate, realStats, millis());
+  sensEvNote('L', e, d, held ? SENSEV_FL_HELD : !sensorMuted && !confirmed ? SENSEV_FL_UNCONF : 0);
+  // d: 0 = unknown, 1 = overhead, 0x3F = out of range
+  if (sensorMuted) LOG.printf("[MUTED] sensor strike ignored: %u km, energy %lu\n", d, (unsigned long)e);
+  else if (held) {                                   // no alert, record, wake or MQTT strike
+    heldStrikes++;
+    if (blHeld < 255) blHeld++;
+    LOG.printf("[HELD] too noisy, strike not used: %u km, energy %lu (NF %u WD %u SR %u)\n",
+               d, (unsigned long)e, noiseFloor, watchdog, spikeRej);
+  } else {
+    LOG.printf("[STRIKE] sensor: NF %u WD %u SR %u %s\n", noiseFloor, watchdog, spikeRej,
+               confirmed ? "confirmed" : "unconfirmed (waits for a later strike)");
+    if (confirmed) onRealStrike(e, d);
+    else onUnconfirmedStrike(e, d);
+  }
 }
 
 static void readInterrupt() {
   uint8_t intReg;
   sensorReadMs = millis();
-  if (!readRegOk(0x03, intReg)) { reg3Ok = false; return; }   // failure counted; 0xFF must not look like an event
+  if (!readRegOk(0x03, intReg)) {                    // failure counted; 0xFF must not look like an event
+    reg3Ok = false;
+    blindTick(blindWatch, true, sensorReadMs);       // the chip may have cleared a strike that never arrived here
+    return;
+  }
   reg3Last = intReg;                                 // the config check reads MASK_DIST from here
   reg3Ok = true;
   uint8_t reason = intReg & 0x0F;
+  bool stale = sigStale;
+  sigStale = false;
 
-  if (reason == 0x01) {
+  if (reason == 0x01 && sigOn) {                     // expected during the check: not an event
+    if (!stale && sig.noise(millis())) sigResult();
+    sigApply();
+  } else if (reason == 0x01) {
     sensEvNote('N', 0, 0xFF);
     onNoiseHigh();
   } else if (reason == 0x04) {
@@ -1037,15 +1251,20 @@ static void readInterrupt() {
     if (!irqModeActive()) delay(5);                  // polling: let the result registers settle; the IRQ path already waited
     uint32_t e;
     uint8_t d;
-    if (!readStrikeOk(e, d)) {                       // the INT read already cleared the event: it is lost
-      sensEvNote('L', 0, 0xFF);
-      LOG.println("[I2C] strike read failed - strike dropped");
-      return;
+    // The INT read released the IRQ, but energy and distance stay in their registers: try again. If all fail, the
+    // strike still counts, with unknown distance (no countdown of its own).
+    bool ok = false;
+    for (int i = 0; i < 3 && !ok; i++) {
+      if (i) delay(1);
+      ok = readStrikeOk(e, d);
     }
-    sensEvNote('L', e, d);
-    // d: 0 = unknown, 1 = overhead, 0x3F = out of range
-    if (sensorMuted) LOG.printf("[MUTED] sensor strike ignored: %u km, energy %lu\n", d, (unsigned long)e);
-    else onRealStrike(e, d);
+    if (!ok) {
+      e = 0;
+      d = DIST_UNKNOWN;
+      LOG.println("[I2C] strike read failed - counted with unknown distance");
+      blindTick(blindWatch, true, millis());         // it may have been close: a running countdown must not end in green
+    }
+    sensorStrike(e, d);
   }
 }
 
@@ -1080,6 +1299,21 @@ void sensorRecover() {
   LOG.println("[I2C] sensor back");
 }
 
+// Not found at boot (loose plug, slow start): look again every SENSOR_RETRY_MS, on the soldered bus only. A sensor that
+// answers is taken over as a lost one, so sensorRecover() sets it up. Without an antenna sweep in NVS it runs polled, at
+// the default cap, until the next boot.
+static void sensorFindLate(uint32_t now) {
+  if (now - sensorRetryMs < SENSOR_RETRY_MS) return;
+  sensorRetryMs = now;
+  sensorBus = BUS_WIRE;
+  if (!sensorPresent()) { sensorBus = BUS_NONE; return; }
+  LOG.println("[AS3935] Found on D4/D5 (late)");
+  irqWired = tunSaved != 0xFF;
+  sensorOk = sensorLost = true;
+  uiDirty = true;
+  sensorRecover();
+}
+
 // Every CONFIG_CHECK_MS: read back what we set. A chip that reset itself (brownout, ESD) answers with
 // its defaults. Re-init only on a mismatch: a blind periodic re-init would clear the storm statistics.
 void checkSensorConfig() {
@@ -1088,39 +1322,57 @@ void checkSensorConfig() {
   uint8_t wantMask = PROFILES[profEff].maskDist;
   bool ok = (r0 & 0x3F) == (afeValue() & 0x3E)
          && (r1 & 0x7F) == (uint8_t)((noiseFloor << 4) | (watchdog & 0x0F))
-         && (r2 & 0x3F) == (uint8_t)(((cfg.mnl & 3) << 4) | (spikeRej & 0x0F))
-         && (r8 & 0x0F) == tunCap
+         && (r2 & 0x3F) == (uint8_t)((mnlChip << 4) | (spikeRej & 0x0F))
+         && (r8 & 0xEF) == tunCap                               // also no DISP_* bit left on: the chip would put a clock on IRQ (bit 4 is not ours)
          && (!reg3Ok || ((reg3Last >> 5) & 1) == wantMask);   // REG0x03 comes from the last poll: a second read would eat an interrupt
-  if (ok) return;
+  if (ok) {
+    if (!rcoCalOk) rcoCalOk = calibrateRCO();        // about 7 ms, once a minute until it works; clears no statistics
+    return;
+  }
+  cfgReinitN++;
   LOG.printf("[AS3935] config lost - re-init (REG0=%02X REG1=%02X REG2=%02X REG8=%02X)\n", r0, r1, r2, r8);
   initSensor(false);
 }
 
 void sensorTick(uint32_t now) {
-  if (!sensorOk) return;
+  if (!sensorOk) { sensorFindLate(now); return; }
+  static bool lostShown = false;                     // a dark screen must not hide that nothing is listening (screenTick keeps it on)
+  if (sensorLost != lostShown) {
+    lostShown = sensorLost;
+    if (sensorLost) {
+      if (demoActive) exitDemo("sensor lost");
+      screenWake("sensor lost");
+    }
+  }
   if (sensorLost) {
     if (now - sensorRetryMs >= SENSOR_RETRY_MS) { sensorRetryMs = now; sensorRecover(); }
     return;
   }
+  sigTick();
   pollSensor();
+  mnlTick();
   if (!sensorLost && now - cfgCheckMs >= CONFIG_CHECK_MS) { cfgCheckMs = now; checkSensorConfig(); }
 }
 
 // -- Reset filters ---------------------------------------------------------------
 // Noise floor, WD and SR back to their minimums, chip statistics cleared (REG0x02 bit 6 CL_STAT
-// high-low-high, per the datasheet). MNL stays. The 30-30 countdown and the alert stage are NOT touched:
+// high-low-high, per the datasheet), but not while an alert is on: in STATION the chip would then wait for five new
+// strikes, and none of them would restart the countdown. MNL stays. The 30-30 countdown and the alert stage are NOT touched:
 // no filter button may pretend it is safe. The 3 s hold on Records (resetRecords) is the one deliberate way
 // to clear them.
 void resetFilters() {
   noiseFloor = NF_DEFAULT;
+  nfDecay.reset();
   watchdog = PROFILES[profEff].wd;
   spikeRej = PROFILES[profEff].sr;
   noiseFault = false;
   if (sensorOk) {
     applyWatchdogSpike();
-    maskWrite(0x02, 0x40, 0x40);
-    maskWrite(0x02, 0x40, 0x00);
-    maskWrite(0x02, 0x40, 0x40);
+    if (alertCompute(realStats, millis()) == ALERT_IDLE) {
+      maskWrite(0x02, 0x40, 0x40);
+      maskWrite(0x02, 0x40, 0x00);
+      maskWrite(0x02, 0x40, 0x40);
+    }
   }
   senseLastAdj = nfLastAdj = millis();
   nfLastRaise = millis() - NF_RAISE_INTERVAL;
@@ -1152,6 +1404,16 @@ void alertUpdate(uint32_t now) {
   if (toShelter) screenWake("shelter");
 }
 
+// A dark screen does not show that a noise fault switched the alerts off: light it once per long spell (noise_gate.h).
+// It is no touch and no strike, and it holds nothing on: the usual timeout turns the screen off again.
+static void noiseWakeCheck(uint32_t now) {
+  bool blocked = demoActive || sensorMuted || sensorLost || !sensorOk;
+  if (!noiseWakeTick(noiseWake, strikeHeld(noiseFault, PROFILES[profEff].freeze), blocked, screenOn, curPage == PAGE_MAIN, now))
+    return;
+  setPage(PAGE_MAIN, "too noisy");
+  screenWake("too noisy");
+}
+
 // -- Loop ----------------------------------------------------------------
 void loop() {
   loopStartUs = micros();
@@ -1174,8 +1436,16 @@ void loop() {
   uint32_t now = millis();
   binsAdvance(realStats, now);
   ageCap(realStats, now);
-  if (stormSeen && now - stormLastMs >= STORM_GAP_MS) { stormSeen = false; stormCount = 0; }
-  if (clearTick(realStats, now)) LOG.println("[CLEAR] 30 min since the last close strike");
+  gateAge(cgate, now);
+  // Not while a strike waits (15 min at most): confirmed later, it may still belong to this storm (recordsOnStrike decides).
+  if (stormSeen && !cgate.n && now - stormLastMs >= STORM_GAP_MS) { stormSeen = false; stormCount = 0; }
+  // The countdown ends in this pass: check the chip's setup now, not up to a minute after a green message.
+  if (realStats.clearRunning && now - realStats.clearFromMs >= CLEAR_MS && sensorOk && !sensorLost) checkSensorConfig();
+  bool deaf = sensorDeaf();
+  blindTick(blindWatch, deaf || !rcoCalOk || i2cFails, now);
+  bool gapHidden = deaf || demoActive || cgate.n || alertStage == ALERT_SHELTER || curPage != PAGE_MAIN;   // Main cannot show NOT CLEAR now
+  if (gapClearTick(blindWatch, realStats, gapHidden, now))
+    LOG.printf("[CLEAR] 30 min since the last close strike%s\n", blindWatch.endGap ? " (sensor gap: not clear)" : "");
   if (demoActive) {
     binsAdvance(demoStats, now);
     ageCap(demoStats, now);
@@ -1184,7 +1454,8 @@ void loop() {
   CRUMB(CS_ALERT);
   alertUpdate(now);
   CRUMB(CS_SCREEN);
-  screenTick(now);
+  noiseWakeCheck(millis());
+  screenTick(millis());          // not `now`: alertUpdate() may just have woken the screen, and then lastActMs is later
   CRUMB(CS_UITICK);
   if (resetMsgUntil && (int32_t)(now - resetMsgUntil) >= 0) resetMsgUntil = 0;
   if (filtersMsgUntil && (int32_t)(now - filtersMsgUntil) >= 0) filtersMsgUntil = 0;

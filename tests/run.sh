@@ -9,5 +9,5 @@ for t in "$ROOT"/tests/*_test.cpp; do
   name="$(basename "$t" .cpp)"
   c++ -std=c++17 -Wall -Wextra -Werror -I "$ROOT/FlashBee" "$t" -o "$OUT/$name"
   printf '%s: ' "$name"
-  "$OUT/$name"
+  "$OUT/$name" "$ROOT/FlashBee"
 done

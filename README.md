@@ -21,28 +21,35 @@ This version adds a storm chart, a flash-to-thunder timer, saved records and opt
 | Waiting, with moving rings | Listening for sensor reports. The rings do not indicate direction. |
 | Distance | The AS3935 estimates the near edge of a storm, up to 40 km (about 25 miles). |
 | APPROACHING, MOVING AWAY or STEADY | A trend based on recent distance estimates. It needs at least three readings spanning two minutes. |
-| ACTIVITY | At least one report in the past 15 minutes and no SHELTER alert. |
-| SHELTER | A report within 16 km (about 10 miles) in the past 30 minutes, or at least five reports in 15 minutes. Unknown distances count toward the five. Out-of-range reports do not. |
+| NEEDS ANOTHER STRIKE | One strike so far, and no SHELTER. It counts once a second one comes 10 seconds to 15 minutes later. |
+| ACTIVITY | A confirmed report in the past 15 minutes and no SHELTER alert. |
+| SHELTER | A report within 16 km (about 10 miles) in the past 30 minutes, or at least five reports in 15 minutes. Unknown distances count toward the five. Out-of-range reports do not. One strike alone never starts it. |
 | ALL CLEAR IN | Each close report restarts the 30-minute countdown. If sensing is healthy and no alert remains, ALL CLEAR can appear in green for one minute when the countdown ends. |
+| NOT CLEAR: SENSOR GAP | Shown instead of the green ALL CLEAR when strikes were not counted for a part of the 30 minutes. |
+| TOO NOISY: ALERTS OFF | Heavy electrical noise. Strikes are ignored, real ones too. A dark screen lights once after 10 minutes of it. |
+| SENSOR LOST | The sensor stopped answering, so no lightning is detected. It lights a dark screen. |
+| MUTED: ALERTS OFF | Muted from a computer for a test. Strikes are ignored. |
+
+The dark screen keeps a faint glow on purpose, because the sensor is quieter that way. A fully dark screen means the unit is off or its battery is empty: it is not listening. The three brightness levels are 160, 200 and 255 of 255. The **Signal** page checks for noise, to help you pick a good spot.
 
 Swipe to the **Storm chart** to see the last hour in five-minute bars. The dots show distances for up to 256 recent reports. A **+** after a 15-minute count means there may have been more. The alert keeps the five qualifying reports it needs even if the chart fills with out-of-range readings.
 
-**Flash-to-bang** measures the time from a flash to its thunder. From indoors, tap anywhere on that page at the flash and again at the thunder. At 2.0 seconds it shows **0.40 mi**. At 2.2 seconds it shows **0.44 mi**. Miles at or above one and all kilometre estimates use one decimal. The three most recent results stay visible. The sensor and timer can disagree because they estimate different things.
+**Flash-to-bang** measures the time from a flash to its thunder. From indoors, tap anywhere on that page at the flash and again at the thunder. The second press may last up to a second, and a strike does not take you off the page while the screen is on. At 2.0 seconds it shows **0.40 mi**. At 2.2 seconds it shows **0.44 mi**. Miles at or above one and all kilometre estimates use one decimal. The three most recent results stay visible. The sensor and timer can disagree because they estimate different things.
 
-**Records** survive power-off. Holding RESET on that page for three seconds clears them along with the live alert and countdown. To try a simulated storm without changing records, hold a finger still on Main for three seconds. Hold again to stop.
+**Records** survive power-off. Holding RESET on that page for three seconds clears them along with the live alert and countdown. To try a simulated storm without changing records, hold a finger still on Main for three seconds. Hold again to stop. The demo does not start during a real alert. A restart starts fresh: an alert and its countdown are gone.
 
 ## Build and run
 
 **Version note.** The original v0.1.0 pre-release images enable light sleep and can produce repeated false alerts. Build from this branch for the current firmware and use the guides linked above.
 
 1. Gather the Grove AS3935 sensor, [XIAO ESP32-C3](https://wiki.seeedstudio.com/XIAO_ESP32C3_Getting_Started/), [Round Display for XIAO](https://wiki.seeedstudio.com/get_start_round_display/), battery, switch, wire, screws and printed case. The [build guide](Flash%20Bee%20Guide.pdf) covers parts, wiring, assembly and first boot.
-2. On a Mac with Homebrew, connect only the intended board with a USB data cable. Run `bash flash.sh c3` from the project folder. The script uses the first USB modem port. For the Arduino IDE, other wiring or an existing unit, see [Building and flashing](docs/building.md#flashing).
+2. On a Mac with Homebrew, connect only the intended board with a USB data cable. Run `bash flash.sh c3` from the project folder. The script stops if it finds more than one USB modem port. This version has larger app slots (1.88 MB), which one flash over USB sets up. For that, the Arduino IDE, other wiring or an existing unit, see [Building and flashing](docs/building.md#flashing).
 3. Check the calibration and build with `status` in the serial monitor. Press Ctrl-C to exit. WiFi is off until configured. See the [network reference](docs/firmware.md#network) for OTA, MQTT and Home Assistant.
 
 ## What has been tested
 
-- **Firmware.** The soldered ESP32-C3 unit ran simulated strikes, a 30-minute countdown and the Flash-to-bang checks. Main held 30.3 fps while average display transfer time fell from 16.8 to 12.0 ms. The [bench notes](docs/firmware.md#bench-checks) describe the limits of these checks. Run `bash tests/run.sh` with a C++17 compiler for the four host test suites. The C6 has compile coverage only.
-- **Power.** The screen turns off independently of processor sleep. Light sleep defaults to off because it triggered false reports on battery. False alerts can still occur late in a charge. An earlier build ran about 13 h 50 min on a 400 mAh cell with WiFi off. Runtime on the current build is unmeasured. See [battery tests](docs/firmware.md#light-sleep) and [low-battery cutoff](docs/firmware.md#low-battery-cutoff).
+- **Firmware.** The soldered ESP32-C3 unit ran simulated strikes, a 30-minute countdown and the Flash-to-bang checks. Main draws at 30 fps and sends only the pixels that the rings change. Those bench checks ran on earlier builds. The [bench notes](docs/firmware.md#bench-checks) describe the limits of these checks. Run `bash tests/run.sh` with a C++17 compiler for the ten host test suites. The C6 has compile coverage only.
+- **Power.** The screen turns off independently of processor sleep, and keeps a glow behind it. Light sleep defaults to off because it triggered false reports on battery. The unit switches itself off at 3.60 V and starts again at 3.80 V on a charger. Expect about 6 hours per charge from a 400 mAh cell with WiFi off. That is worked out from the log of one run, not a full run on this version. Earlier versions ran about 14 hours. False alerts can still occur. See [battery tests](docs/firmware.md#light-sleep) and [low-battery cutoff](docs/firmware.md#low-battery-cutoff).
 - **Network.** MQTT and Home Assistant discovery have been exercised. Overnight reliability with the revised WiFi buffer limits remains unverified.
 - **Enclosures.** The soldered unit uses gokux’s case. The printed [travel case](docs/building.md#travel-case) works. The [solderless enclosure](docs/building.md#solderless-enclosure) and microSD adapter are untested designs.
 
@@ -51,7 +58,7 @@ Swipe to the **Storm chart** to see the last hour in five-minute bars. The dots 
 | Path | What it is |
 |---|---|
 | `FlashBee/` | Arduino firmware |
-| `tests/` | Host tests for alerts, timer formatting, display updates and battery cutoff |
+| `tests/` | Host tests for alerts, noise handling, timer formatting, display updates, MQTT commands and battery cutoff |
 | `Flash Bee Quick Start.pdf`, `Flash Bee Guide.pdf` | Printable guides, built by `guide/make_guide.py` |
 | `Flash Bee/` | gokux's case: STL, STEP and PrusaSlicer projects |
 | `enclosure/` | OpenSCAD designs: the travel case, the solderless case (not printed) and a concept; sliced files in `exports/` |

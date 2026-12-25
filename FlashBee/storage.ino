@@ -3,7 +3,7 @@
 //       prof (u8, ProfileMode 0-2: AUTO/STATION/PORTABLE; STORMCHASE is never saved),
 //       network (net.ino): wSsid wPass otaPass mHost mPort mUser mPass mPfx haDisc net.
 //       gain and mnl are old keys: the profile decides both now, they are ignored (and left in place).
-//       bootCount, crashCount (u32), lastCrash (u8): restart diagnostics, written once per boot.
+//       bootCount, crashCount (u32), lastCrash (u8): restart diagnostics, written once per boot; brownCount (u32) on a brown-out only.
 //       blm (blob, BattLogMeta), bl0..bl11 (blobs of 24 BattLogEntry): the battery run log (battery.ino); kept by factoryReset and diag reset.
 //       crumb (blob, struct Crumb): where the loop was at the last crash; written on a crash boot only.
 //       tunCap (u8 0-15, antenna TUN_CAP; absent = never tuned), lcoHz (u32, LCO measured at that cap).
@@ -12,7 +12,9 @@
 // Writes are deferred: a change is written at most once per NVS_MIN_INTERVAL_MS (10 s), only the
 // keys that changed. persistFlush() writes at once (leaving Settings, resetting records).
 
-static const uint8_t BRIGHT_DUTY[3] = { 40, 120, 255 };
+static constexpr uint8_t BRIGHT_DUTY[3] = { 160, 200, 255 };
+static_assert(BRIGHT_DUTY[0] >= QUIET_DUTY_MIN, "LOW brightness is in the AS3935 noisy range");
+static_assert(SCREEN_OFF_GLOW >= QUIET_DUTY_MIN, "screen-off glow is in the AS3935 noisy range");
 static const char* const BRIGHT_NAME[3] = { "LOW", "MED", "HIGH" };
 static const uint32_t SCR_MS[SCR_COUNT] = { 30000UL, 60000UL, 120000UL, 300000UL, 600000UL, 0 };   // 0 = never
 static const char* const SCR_NAME[SCR_COUNT] = { "30 SEC", "1 MIN", "2 MIN", "5 MIN", "10 MIN", "NEVER" };
@@ -133,6 +135,7 @@ void recordsOnStrike(uint32_t e, uint8_t d, uint32_t now) {
 }
 
 void resetRecords() {
+  burstLeft = 0;                 // a running test burst would fill them again
   rec = Records{};
   stormSeen = false;
   stormCount = 0;
@@ -140,6 +143,8 @@ void resetRecords() {
   // reboot would. The demo's Stats are not touched. alertUpdate() logs the SHELTER/ACTIVITY -> IDLE change.
   memset(&realStats, 0, sizeof(realStats));
   histInvalidate(realStats);
+  gateReset(cgate);
+  blindWatch.endGap = false;
   LOG.println("[REC] reset (records, strike history and 30-30 countdown cleared)");
   alertUpdate(millis());
   persistFlush("reset");
@@ -147,15 +152,19 @@ void resetRecords() {
 }
 
 void applyBrightness() {
-  ledcWrite(BL_PIN, screenOn ? BRIGHT_DUTY[cfg.bright] : 0);   // never light a sleeping panel
+  ledcWrite(BL_PIN, screenOn ? BRIGHT_DUTY[screenDim ? 0 : cfg.bright] : blGlow);   // never the saved level behind a sleeping panel
 }
 
 const char* brightName() { return BRIGHT_NAME[cfg.bright]; }
 
 // -- Screen power ----------------------------------------------------------------
-// Off = backlight duty 0, then DISPOFF and SLPIN to the panel. Wake = SLPOUT, 120 ms, DISPON, one frame
-// pushed, then the backlight. drawUI() does nothing while the screen is off.
+// Off = backlight duty 0, then DISPOFF and SLPIN to the panel; the backlight then comes back at SCREEN_OFF_GLOW,
+// because the AS3935 gives false strikes with it off or low (not while light sleep is allowed: the PWM stops there
+// and the pin could freeze high). Wake = backlight 0, SLPOUT, 120 ms, DISPON, one frame pushed, then the backlight.
+// drawUI() does nothing while the screen is off.
 const char* scrName() { return SCR_NAME[cfg.scr]; }
+
+static uint8_t glowWanted() { return sleepEnabled ? 0 : SCREEN_OFF_GLOW; }
 
 void screenOff() {
   if (!screenOn) return;
@@ -165,7 +174,23 @@ void screenOff() {
   ledcWrite(BL_PIN, 0);
   tft.writecommand(TFT_CMD_DISPOFF);
   tft.writecommand(TFT_CMD_SLPIN);
-  LOG.printf("[SCREEN] off (no touch or strike for %s)\n", scrName());
+  blGlow = glowWanted();
+  if (blGlow) {
+    delay(120);                                    // light nothing until the panel is asleep
+    applyBrightness();
+  }
+  LOG.printf("[SCREEN] off (no touch or strike for %s)%s\n", scrName(), blGlow ? ", glow on" : "");
+}
+
+// Every pass, before restOrSleep() can sleep (so `sleep on` takes the glow away first): follow `sleep on|off`.
+void glowTick() {
+  uint8_t duty = screenOn ? 0 : glowWanted();
+  if (duty == blGlow) return;
+  blGlow = duty;
+  if (screenOn) return;
+  applyBrightness();
+  if (!duty) delay(1);                                    // the PWM takes a new duty at its next period (200 us)
+  LOG.printf("[SCREEN] glow %u (%s)\n", duty, duty ? "light sleep off" : "light sleep on");
 }
 
 // Any activity (strike, touch, console draw command, SHELTER) lands here. Cheap when already on.
@@ -174,10 +199,13 @@ void screenWake(const char* why) {
   if (screenOn) return;
   CRUMB(CS_SCREEN);
   CRUMB_EVT(CE_SCR_ON);
+  blGlow = 0;
+  ledcWrite(BL_PIN, 0);                            // dark until the fresh frame is on the panel
   tft.writecommand(TFT_CMD_SLPOUT);
   delay(120);                                      // the panel needs 120 ms after SLPOUT
   tft.writecommand(TFT_CMD_DISPON);
   screenOn = true;
+  screenDim = false;
   if (blWakes < 255) blWakes++;
   if (!strcmp(why, "touch") && blTouch < 255) blTouch++;
   uiDirty = true;
@@ -186,17 +214,39 @@ void screenWake(const char* why) {
   LOG.printf("[SCREEN] on (%s)\n", why);
 }
 
-// The ordinary screen timeout has usually elapsed by the time a 30-minute countdown ends.
+// The minute after a countdown has ended (clear_gate.h).
+static bool clearMsgDue() { return alertStage == ALERT_IDLE && curPage == PAGE_MAIN; }
+
+// Green ALL CLEAR: the sensor works now, and worked for the whole countdown.
 bool showClearBanner() {
-  return st->clearDoneShow && alertStage == ALERT_IDLE && curPage == PAGE_MAIN &&
-         (demoActive || (sensorOk && !sensorLost && !noiseFault && rcoCalOk && !sensorMuted));
+  if (demoActive) return clearMsgDue() && demoStats.clearDoneShow;
+  return clearMsgDue() && clearGreen(blindWatch, realStats) && !sensorDeaf() && !noiseFault && rcoCalOk;
 }
 
+// Orange instead: strikes were not used for a part of the countdown, so nobody knows. Also in ACTIVITY: far strikes are
+// common when a storm moves away.
+static bool clearGapDue() { return alertStage != ALERT_SHELTER && !demoActive && clearOrange(blindWatch, realStats); }
+bool showClearGap() { return clearGapDue() && curPage == PAGE_MAIN; }
+
 void screenTick(uint32_t now) {
-  if (!screenOn || SCR_MS[cfg.scr] == 0) return;
-  if (alertStage == ALERT_SHELTER || showClearBanner() || ts.down || f2b.state == F2B_TIMING) return;
+  if (!screenOn) return;
   uint32_t idle = min(now - lastTouchMs, now - lastActMs);
-  if (idle >= SCR_MS[cfg.scr]) screenOff();
+  bool shelter = alertStage == ALERT_SHELTER;
+  bool held = screenHeld(shelter, !demoActive && (cgate.n || sensorLost || !sensorOk));   // the demo behaves as without the waiting real strikes
+  // The ordinary screen timeout has usually elapsed by the time a 30-minute countdown ends.
+  // On another page the screen stays on until Main comes back and shows the orange message.
+  bool clearMsg = showClearBanner() || (clearGapDue() && clearOrangeHolds(blindWatch, realStats, sensorDeaf(), now));
+  if (!clearMsg && !ts.down && f2b.state != F2B_TIMING && screenTimedOut(SCR_MS[cfg.scr], idle, held)) {
+    screenOff();
+    return;
+  }
+  bool dim = shelterDim(held, SCR_MS[cfg.scr] == 0, idle);
+  if (dim != screenDim) {                          // back to full in the same pass as the touch or strike, before the draw
+    screenDim = dim;
+    applyBrightness();
+    if (dim) LOG.printf("[SCREEN] dimmed (%s, no touch or strike for 3 min)\n", shelter ? "SHELTER" : cgate.n ? "strike not yet confirmed" : sensorOk ? "sensor lost" : "no sensor");
+    else LOG.println("[SCREEN] full brightness");
+  }
 }
 
 // -- Restart diagnostics and watchdog ---------------------------------------------------
@@ -251,13 +301,15 @@ void bootDiag() {
   if (!heapOk) { heapRecClear(); memset(&heapFail, 0, sizeof(heapFail)); heapFail.magic = HEAPLOW_MAGIC; }
   else if (heapFail.magic != HEAPLOW_MAGIC) { memset(&heapFail, 0, sizeof(heapFail)); heapFail.magic = HEAPLOW_MAGIC; }
   heapFailSeen = heapFail.count;
-  if (crash && heapOk) heapLowPrint("[BOOT]");
+  if (crash && heapOk) heapLowPrint("[BOOT]", true);
   if (!prefsOk) { if (crumbOk) crumbSaved = last; return; }
   if (prefs.getBytesLength("crumb") == sizeof(Crumb)) prefs.getBytes("crumb", &crumbSaved, sizeof(Crumb));
   if (crumbOk) { crumbSaved = last; prefs.putBytes("crumb", &last, sizeof(Crumb)); }
   bootCount = prefs.getULong("bootCount", 0) + 1;
   crashCount = prefs.getULong("crashCount", 0);
   lastCrash = prefs.getUChar("lastCrash", 0);
+  brownCount = prefs.getULong("brownCount", 0);
+  if (r == ESP_RST_BROWNOUT) prefs.putULong("brownCount", ++brownCount);
   if (crash) { crashCount++; lastCrash = (uint8_t)r; }
   prefs.putULong("bootCount", bootCount);
   if (crash) { prefs.putULong("crashCount", crashCount); prefs.putUChar("lastCrash", lastCrash); }
@@ -272,19 +324,21 @@ void startWatchdog() {
 
 // Test console: zero the restart diagnostics (RAM and NVS).
 void diagReset() {
-  bootCount = 0; crashCount = 0; lastCrash = 0;
+  bootCount = 0; crashCount = 0; lastCrash = 0; brownCount = 0;
   memset(&crumbSaved, 0, sizeof(crumbSaved));
   if (prefsOk) {
     prefs.remove("crumb");
     prefs.putULong("bootCount", 0);
     prefs.putULong("crashCount", 0);
     prefs.putUChar("lastCrash", 0);
+    prefs.remove("brownCount");
   }
   LOG.println("[DIAG] reset");
 }
 
 // Test console: first-boot state (records, settings, profile AUTO, diagnostics), written to NVS at once. Network settings stay (wifi forget),
-// and so do the antenna tuning and the splash text (an owner label: `splash off` clears it).
+// and so do the antenna tuning and the splash text (an owner label: `splash off` clears it). The console command restarts
+// the board afterwards, which also ends the RAM-only test states (mute, burst, fault, sleep on, demo).
 void factoryReset() {
   resetRecords();
   cfg.miles = USE_MILES;
