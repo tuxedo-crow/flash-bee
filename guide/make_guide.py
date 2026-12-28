@@ -979,8 +979,8 @@ def guide_story(toc):
               "<b>Software:</b> on this route D2 carries the sensor's SDA, so there is no IRQ wire. Before flashing, set "
               "<font face='Courier'>USE_IRQ_TUNING</font> to 0 in FlashBee/FlashBee.h. Without it the antenna is not "
               "tuned and Flash Bee does not use light sleep.",
-              "The lever works the display's own switch, and the charger stays on with the switch off, so this case "
-              "charges while off. If the picture is sideways, send <font face='Courier'>set rot 1</font> (or "
+              "The lever works the display's power switch. <b>Leave the switch on while charging.</b> "
+              "If the picture is sideways, send <font face='Courier'>set rot 1</font> (or "
               "<font face='Courier'>set rot 3</font>) in the serial monitor.",
               "The section in docs/building.md called \"Solderless enclosure\" has the full assembly order.",
           ]),

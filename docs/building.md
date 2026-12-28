@@ -88,7 +88,7 @@ Assembly:
 6. Snap the sensor into the lid cradle (components and Grove socket toward the lid, socket on the left). Put the battery in the bay and plug it into the display's JST socket. Coil the spare cable in the chin, left of the sniffer.
 7. Hook the lid's top tongue into the groove, close it, and fit the two M3 screws.
 
-The thumb tab works the display's own switch. The charger stays on with the switch off, so the device charges while it is off.
+The thumb tab works the display's power switch. Leave the switch on while charging.
 
 Not checked on hardware: the knob travel and the lever fork (from the footprint drawing), the sensor board size (42 x 23 mm estimate), the sniffer outline (SparkFun drawing), and which screen rotation is upright. The display is turned 90 degrees from the original build, so if the picture is sideways, send `set rot 1` (or `set rot 3`) on the serial console.
 
