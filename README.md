@@ -46,6 +46,19 @@ Swipe to the **Storm chart** to see the last hour in five-minute bars. The dots 
 2. On a Mac with Homebrew, connect only the intended board with a USB data cable. Run `bash flash.sh c3` from the project folder. The script stops if it finds more than one USB modem port. This version has larger app slots (1.88 MB), which one flash over USB sets up. For that, the Arduino IDE, other wiring or an existing unit, see [Building and flashing](docs/building.md#flashing).
 3. Check the calibration and build with `status` in the serial monitor. Press Ctrl-C to exit. WiFi is off until configured. See the [network reference](docs/firmware.md#network) for OTA, MQTT and Home Assistant.
 
+## Twin Bolt desk stand
+
+The two lightning bolts cradle the **original soldered Flash Bee** at a 22° angle. The switch and USB port stay accessible. Both versions print without supports. The deeper solderless case needs a different stand.
+
+| Prusa XL · one print | Single extruder · two prints |
+| --- | --- |
+| [![Twin Bolt mockup with solid yellow bolts](enclosure/twin-bolt/views/xl.jpg)](enclosure/twin-bolt/views/xl.jpg) | [![Twin Bolt mockup with yellow faces on dark bolts](enclosure/twin-bolt/views/faces.jpg)](enclosure/twin-bolt/views/faces.jpg) |
+| [XL project](enclosure/twin-bolt/exports/flash-bee-twin-bolt-xl.3mf) · Tool 1 dark, Tool 2 yellow | [Dark stand](enclosure/twin-bolt/exports/flash-bee-twin-bolt_dark.core1.stl) + [yellow faces](enclosure/twin-bolt/exports/flash-bee-twin-bolt_faces.core1.stl) |
+
+These mockups show a simulated reading. The stand passed CAD and slicing checks. Physical fit is still unconfirmed, so try the [10-minute gauge](enclosure/twin-bolt/exports/flash-bee-twin-bolt_fit_test.core1.stl) first.
+
+**[Download the complete print kit](enclosure/twin-bolt/Flash-Bee-Twin-Bolt.zip?raw=1)** · [Illustrated print and assembly guide](enclosure/twin-bolt/README.md)
+
 ## What has been tested
 
 - **Firmware.** The soldered ESP32-C3 unit ran simulated strikes, a 30-minute countdown and the Flash-to-bang checks. Main draws at 30 fps and sends only the pixels that the rings change. Those bench checks ran on earlier builds. The [bench notes](docs/firmware.md#bench-checks) describe the limits of these checks. Run `bash tests/run.sh` with a C++17 compiler for the ten host test suites. The C6 has compile coverage only.
@@ -61,7 +74,7 @@ Swipe to the **Storm chart** to see the last hour in five-minute bars. The dots 
 | `tests/` | Host tests for alerts, noise handling, timer formatting, display updates, MQTT commands and battery cutoff |
 | `Flash Bee Quick Start.pdf`, `Flash Bee Guide.pdf` | Printable guides, built by `guide/make_guide.py` |
 | `Flash Bee/` | gokux's case: STL, STEP and PrusaSlicer projects |
-| `enclosure/` | OpenSCAD designs: the travel case, the solderless case (not printed) and a concept; sliced files in `exports/` |
+| `enclosure/` | OpenSCAD designs and prints for the [Twin Bolt stand](enclosure/twin-bolt/README.md), travel case and solderless case, plus a concept study |
 | `tools/provision.py` | Sets WiFi, OTA and MQTT over USB |
 | [`docs/using.md`](docs/using.md) | What every screen means |
 | [`docs/building.md`](docs/building.md) | Wiring, flashing, enclosures, rebuilding the guides |

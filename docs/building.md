@@ -92,6 +92,16 @@ The thumb tab works the display's power switch. Leave the switch on while chargi
 
 Not checked on hardware: the knob travel and the lever fork (from the footprint drawing), the sensor board size (42 x 23 mm estimate), the sniffer outline (SparkFun drawing), and which screen rotation is upright. The display is turned 90 degrees from the original build, so if the picture is sideways, send `set rot 1` (or `set rot 3`) on the serial console.
 
+## Twin Bolt desk stand
+
+The [Twin Bolt guide](../enclosure/twin-bolt/README.md) includes a small fit gauge for the original soldered case. Start with that check. The stand holds the screen at a 22° tilt and leaves room for the bottom switch and a charging cable.
+
+On a Prusa XL, use the two-color project with dark PETG on Tool 1 and yellow PETG on Tool 2. On a single extruder, print the socketed stand upright and the two yellow faces flat with their pegs up. Dry-fit the pegs before gluing. For one color throughout, use the plain stand without sockets.
+
+[![Exploded CAD view of the two yellow faces and the diamond sockets](../enclosure/twin-bolt/views/attachment.jpg)](../enclosure/twin-bolt/views/attachment.jpg)
+
+[Download the print kit](../enclosure/twin-bolt/Flash-Bee-Twin-Bolt.zip?raw=1) and open `Print Guide.html` for the instructions or `views/rotate.html` to inspect the assembly offline.
+
 ## Travel case
 
 `enclosure/flashbee_travel_case.scad` is a protective clamshell for the assembled device (gokux's case). It prints open and flat in one piece with no supports: two 12 mm deep trays joined by a five-knuckle print-in-place hinge, closed by two 10 x 5 x 3 mm block magnets glued into bosses on the front walls. Inside 54.6 x 99.9 x 24.0 mm; as printed 141.4 x 104.4 x 16.7 mm.
