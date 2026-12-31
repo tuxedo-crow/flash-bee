@@ -83,15 +83,58 @@ def xl_project(plain):
         start = end
     assert start == len(tris)
     dark, left, right = parts
+    assert all(len(part.decompose()) == 1 for part in parts), "Disconnected XL volume"
     assert left.bounding_box()[3] < 0 < right.bounding_box()[0]
     yellow = left + right
     assert (yellow ^ dark).volume() < 1e-5
     assembly = dark + yellow
     assert (assembly - plain).volume() + (plain - assembly).volume() < 1e-4
     print("XL — dark T1 and two T2 bolts reproduce the full cradle")
+    return dark
 
 
-def contacts(plain, dark, faces, gauge):
+def lateral_stops(dock, place, *, gauge=False):
+    # Sample both full-width bands of the STEP case, not the recessed waist.
+    # The short gauge touches the lower band near the back of the case.
+    depth = 4.9 if gauge else 17.1
+    bands = (15.6,) if gauge else (17, 50)
+    sample = md.Manifold.cube([1, 1.4, 1], center=True)
+    for side in (-1, 1):
+        for height in bands:
+            x = (25.7384 - 0.5) * side
+            patch = sample.translate([x, -depth, height])
+            gap = dock.min_gap(place(patch), 3)
+            assert 0.45 <= gap <= 0.47, (side, height, "side clearance", gap)
+            displaced = patch.translate([0.55 * side, 0, 0])
+            assert (dock ^ place(displaced)).volume() > 0.1, (side, height, "no stop")
+            if not gauge:
+                # Roll about the midpoint between patches. A 2° roll must
+                # catch the high side and the opposite low side together.
+                direction = side * np.sign(height - 33.5)
+                pivoted = patch.translate([0, 0, -33.5])
+                rolled = pivoted.rotate([0, 2 * direction, 0]).translate([0, 0, 33.5])
+                assert (dock ^ place(rolled)).volume() > 0.1, (side, height, "roll")
+
+
+def retrofit(pair, *frames):
+    # Reverse the print orientation. The flat outside faces were on the bed.
+    mounted = md.Manifold()
+    for guide in pair.decompose():
+        side = np.sign(guide.bounding_box()[0])
+        placed = guide.translate([2.6 * side, -14, -29.8]).rotate([0, -90 * side, 0])
+        bounds = placed.bounding_box()
+        assert abs(bounds[2] - 5.6) < EPS_MM and abs(bounds[5] - 71.2) < EPS_MM
+        assert abs(min(abs(bounds[0]), abs(bounds[3])) - 25.2) < EPS_MM
+        # Each complete bolster must be part of the connected frame itself,
+        # even before adding the yellow faces or the XL's second material.
+        for frame in frames:
+            assert (placed - frame).volume() < 1e-5, (side, "missing built-in bolster")
+        mounted += placed
+    print("Both bolsters are built into the plain, socketed and XL frames")
+    return mounted
+
+
+def contacts(plain, dark, faces, gauge, add_ons):
     # Flip the actual print pair over. The two plates trade sides.
     tilt = radians(22)
     origin_y = -3 - 14 * tan(tilt) - 28.3 / cos(tilt)
@@ -105,37 +148,49 @@ def contacts(plain, dark, faces, gauge):
 
     # Sweep a conservative 52 x 20.7 mm case with the original lower flats
     # through 100 mm, ending 1 mm above the seat, then settle against the back.
-    def bee(travel):
+    def bee(travel, half_width=26):
         def h(x):
             return 2.98895 + (x - 14.61155) * 0.6549305384 / 0.7556890828
-        outline = [[-26, h(26)], [-9, h(9)], [9, h(9)], [26, h(26)], [26, 97 + travel], [-26, 97 + travel]]
+        w = half_width
+        outline = [[-w, h(w)], [-9, h(9)], [9, h(9)], [w, h(w)], [w, 97 + travel], [-w, 97 + travel]]
         return md.CrossSection([outline]).extrude(20.7).rotate([90, 0, 0])
 
     def seated(obj):
         return obj.rotate([-22, 0, 0]).translate([0, -3, 14])
 
     def upright(obj):
-        return obj.translate([0, 11, 1.2])
+        return obj.translate([0, 11, 0.6])
 
-    # Centre the proxy so the rear wall cannot mask a gap at either seat.
-    # With 0.05 mm of additional travel both flanks must enter their supports.
-    route = bee(100).translate([0, -0.65, 1])
+    fitted = dark + mounted
+    for dock in (plain, fitted, add_ons):
+        lateral_stops(dock, seated)
+    lateral_stops(gauge, upright, gauge=True)
+    print("Bolsters — both bands catch 2° of roll each way, gauge matches the lower band")
+
+    # Test the original fore-aft clearance through the centre, then the
+    # nominal 51.5 mm case and an oversize 52 mm case between the guides.
     centred = bee(0).translate([0, -0.65, 0])
     switch = md.Manifold.cube([17.2, 9, 12]).translate([-8.6, -18, -4])
-    fitted = dark + mounted
     for dock, place in ((plain, seated), (fitted, seated), (gauge, upright)):
-        assert dock.min_gap(place(route), 2) >= 0.64 - EPS_MM
+        for width, clearance in ((51, 0.64), (51.5, 0.45), (52, 0.20)):
+            route = bee(100, width / 2).translate([0, -0.65, 1])
+            assert dock.min_gap(place(route), 2) >= clearance - EPS_MM
         assert dock.min_gap(place(switch), 6) >= 4.9 - EPS_MM
+        # With 0.05 mm of additional travel, both flanks should enter
+        # their full contact area. The gauge samples a narrower strip.
+        contact_width = 2.25 if dock is gauge else 11.7
         for x in (-33, 13):
             edge = centred ^ md.Manifold.cube([20, 30, 100]).translate([x, -25, -3])
             assert (dock ^ place(edge)).volume() < 1e-5
-            assert (dock ^ place(edge.translate([0, 0, -0.05]))).volume() > 5
+            contact = (dock ^ place(edge.translate([0, 0, -0.05]))).volume()
+            assert contact > 0.99 * contact_width * 20.7 * 0.05
 
     # A 17 mm fingertip sweeps 3 mm either way under the switch.
     finger = md.Manifold.cylinder(56, 8.5, quality=64).rotate([90, 0, 0]).translate([0, -15.8, 10.8])
     swipe = (finger.translate([-3, 0, 0]) + finger.translate([3, 0, 0])).hull()
     cord = md.Manifold.cylinder(80, 3, quality=64).rotate([0, 90, 0]).translate([-40, 43.2, 9.35])
     screen = md.Manifold.cylinder(50, 18, quality=64).rotate([90, 0, 0]).translate([0.083, -20, 58.905])
+    front = md.Manifold.cube([150, 50, 180]).translate([-75, -72.1, -10])
     plug = md.Manifold.cube([52, 12.15, 117]).translate([24.9, -10.15, 51.4])
     for dock in (plain, fitted):
         assert dock.min_gap(seated(bee(0)), 1) < 1e-5
@@ -143,11 +198,15 @@ def contacts(plain, dark, faces, gauge):
         assert dock.min_gap(seated(plug), 10) > 5.5
         assert dock.min_gap(swipe, 5) >= 2 - EPS_MM
         assert dock.min_gap(cord, 2) >= 0.35 - EPS_MM
-        assert dock.min_gap(seated(screen), 25) > 18
+        # Check the new side tips and retain the wider opening past the front lips.
+        assert dock.min_gap(seated(screen), 25) > 9
+        assert (dock ^ seated(front)).min_gap(seated(screen), 25) > 18
     print("Fit — both seats engage, drop-in path, switch, screen, USB and cable are clear")
 
 
 if __name__ == "__main__":
     plain = plate("stand")
-    xl_project(plain)
-    contacts(plain, plate("dark"), plate("faces", 2), plate("fit_test"))
+    dark = plate("dark")
+    xl_frame = xl_project(plain)
+    add_ons = retrofit(plate("bolsters", 2), plain, dark, xl_frame)
+    contacts(plain, dark, plate("faces", 2), plate("fit_test"), add_ons)

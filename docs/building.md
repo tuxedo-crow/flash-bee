@@ -94,7 +94,9 @@ Not checked on hardware: the knob travel and the lever fork (from the footprint 
 
 ## Twin Bolt desk stand
 
-The [Twin Bolt guide](../enclosure/twin-bolt/README.md) includes a small fit gauge for the original soldered case. Start with that check. The stand holds the screen at a 22° tilt and leaves room for the bottom switch and a charging cable.
+All three versions have side bolsters built into the stand. They hold the original soldered case at a 22° tilt and leave room for the bottom switch and a charging cable. Try the [fit gauge](../enclosure/twin-bolt/exports/flash-bee-twin-bolt_fit_test.core1.stl) first to check the width and depth.
+
+If you already printed the original stand, you can [add just the two bolsters](../enclosure/twin-bolt/README.md#add-bolsters-to-an-existing-stand). Dry-fit them behind the lightning bolts before gluing.
 
 On a Prusa XL, use the two-color project with dark PETG on Tool 1 and yellow PETG on Tool 2. On a single extruder, print the socketed stand upright and the two yellow faces flat with their pegs up. Dry-fit the pegs before gluing. For one color throughout, use the plain stand without sockets.
 

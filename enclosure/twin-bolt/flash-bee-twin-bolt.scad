@@ -1,19 +1,22 @@
 // Twin Bolt | single-piece desk stand for the original soldered Flash Bee.
 // Requires BOSL2. Units are mm. The bed is Z=0, X=0 bisects the switch,
 // Y=0 is 3 mm behind the Bee's lower back corner. Look from -Y.
-// Print stand (plain), or dark + faces (two jobs), or the assembled XL project.
+// Print stand (plain), dark + faces (two jobs), or the assembled XL project.
+// For a stand already printed without side supports, print just bolsters.
 // The *_preview modes show the assembled colors in F5.
 include <BOSL2/std.scad>
 
-part = "xl_preview"; // [xl_preview, faces_preview, dark, faces, fit_test, stand, xl_body, xl_bolts]
+part = "xl_preview"; // [xl_preview, faces_preview, dark, faces, fit_test, stand, bolsters, xl_body, xl_bolts]
 
 // The assembled STEP is 20.694 deep, including the black bezel.
 bee_depth = 20.7;
+bee_width = 51.5;          // 51.477 across the two broad sections in the STEP
 // The same case seats on both printers. Size the open cradle and cord
 // channel for the larger free fit. Only the Core One+ has peg sockets.
 core1_square_free = 0.35;  // per side, inferred from Core One+ PETG gauges
 xl_square_free = 0.10;     // per side, measured on the Prusa XL
 case_margin = 0.30;        // extra per side for case assembly and tilted faces
+side_margin = 0.10;        // extra per side on the straight case flats
 lean = 22;                 // degrees back from vertical
 
 /* [Hidden] */
@@ -30,6 +33,12 @@ root_z = 4;                // legs overlap the deck below its top bevel
 slot_x = 27*line;          // half width of the finger opening in the deck
 seat_x = 30*line;          // inner edge of each sloped seat
 seat_outer = 56*line;
+side_clear = free_gap + side_margin;
+side_x = bee_width/2 + side_clear;
+side_t = 8*line;
+side_top = 71.2;
+lead = 1.6;                // flare each inside edge for insertion
+lead_h = 2.4;
 guard_t = 6*line;          // minimum retaining lip behind the raised bolt
 bolt_t = 14*line;
 fin_x = 22*line;
@@ -67,10 +76,12 @@ assert(fin_heel-fin_leg > y_at(0,fin_apex)+fin_leg);
 assert(fin_heel-fin_leg-(y_at(0,fin_apex)+fin_leg) < fin_apex-root_z);
 assert(y_at(throat+bolt_t,root_z) > -39.6+1.6, "Move the toes forward for this case");
 assert(throat > bee_depth && seat_x>11.6 && seat_outer<26);
+assert(side_x > seat_outer && side_t-lead >= 4*line && lead <= lead_h);
 assert(guide_half>cord_d/2 && guide_h>guide_floor && guide_floor>=deck_h);
-for (t=[guard_t,bolt_t,fin_w,fin_leg,seat_outer-seat_x]) assert(on_grid(t,line));
-for (h=[lift,deck_h,root_z,fin_top,fin_apex,guide_h,guide_floor]) assert(on_grid(h,layer));
+for (t=[guard_t,bolt_t,fin_w,fin_leg,seat_outer-seat_x,side_t]) assert(on_grid(t,line));
+for (h=[lift,deck_h,root_z,fin_top,fin_apex,guide_h,guide_floor,side_top,lead_h]) assert(on_grid(h,layer));
 echo(throat_mm=throat, lean_deg=lean, switch_opening_mm=2*seat_x,
+     side_opening_mm=2*side_x, entry_mm=2*(side_x+lead),
      finger_slot_mm=2*slot_x, cable_floor_width_mm=2*guide_half);
 
 module pair() {
@@ -141,6 +152,41 @@ module foot() {
     }
 }
 
+// The Bee is full width 15–22 and 49–71 mm above its bottom. Catch both
+// bands. At the upper band leave only a narrow tongue ahead of the USB plug.
+// The flat outside also serves as the print bed for the retrofit pair.
+module bolster(retrofit=false) {
+    base = retrofit ? deck_h : root_z;
+    front = retrofit ? throat-eps : throat+eps;
+    heel = throat-30*line;
+    tip = throat-14*line;
+    lower = 37.6;
+    upper = 60;
+    pad_base = base+4*layer;  // clear the corner where the old foot meets the deck
+    pad_top = 20;
+    pad_x = retrofit ? seat_outer : seat_outer-eps;
+    assert(heel < tip && tip >= 10.15+5.5, "Leave room behind the tip for USB");
+    assert(abs(y_at(tip,upper)-y_at(heel,lower)) <= upper-lower);
+    profile = [[y_at(front,base),base],[y_at(heel,base),base],
+               [y_at(heel,lower),lower],[y_at(tip,upper),upper],
+               [y_at(tip,side_top),side_top],[y_at(front,side_top),side_top]];
+    difference() {
+        translate([side_x,0,0]) rotate([90,0,90]) linear_extrude(side_t)
+            polygon(round_corners(profile,radius=[0,0,6,5,1.6,1.6]));
+        // Bevel toward the outside at the mouth. Keep the bearing faces flat.
+        translate([side_x,10,side_top]) rotate([90,0,0]) linear_extrude(55)
+            polygon([[-eps,-lead_h-eps],[lead+eps,eps],[-eps,eps]]);
+    }
+    // The step registers against the outer face of the original sloping foot.
+    inclined_face(heel+2*line) linear_extrude(throat-heel-4*line)
+        translate([pad_x,pad_base]) square([side_x-pad_x+eps,pad_top-pad_base]);
+}
+
+module bolsters() {
+    // Both pads up, wide ends facing each other. Tip each one up about Y.
+    pair() translate([3-deck_h,14,side_x+side_t]) rotate([0,90,0]) bolster(true);
+}
+
 module backrest() {
     // Keep the internal apex sharp. A radius here would make a flat roof.
     frame = [[y_at(0,root_z),root_z],[fin_heel,root_z],
@@ -176,30 +222,37 @@ module stand() {
         lightning();
         return_web();
         foot();
+        bolster();
         backrest();
     }
 }
 
-// Hand-held gauge. It keeps the same contact planes and front-to-back gap,
-// rotated upright to save plastic. Hold the Bee throughout the check.
+// A hand-held gauge for both clearances and the lower contact planes.
+// The outside tabs reach the first full-width band. Hold the Bee upright.
 module fit_test() {
-    wall = 4*line;
-    x1 = seat_x+11*line;
-    floor = 1.2;
-    height = 12.6;
+    wall = 3*line;
+    x1 = seat_x+5*line;
+    floor = 0.6;
+    height = 7.8;
     front_y = -throat-wall;
     bridge = seat_x+line;
+    tab_h = 17;
+    tab_d = 14*line;
+    assert(tab_h-floor > 15 && tab_d > 5 && height > floor+flank(x1));
+    half = [[side_x+wall,wall],[side_x+wall,-tab_d],[side_x,-tab_d],[side_x,0],
+            [x1,0],[x1,front_y],[seat_x,front_y],[seat_x,0]];
     translate([0,throat/2,0]) difference() {
-        // A continuous U on the bed. The crossbar is behind the switch.
-        linear_extrude(height) polygon([
-            [-x1,wall],[-x1,front_y],[-seat_x,front_y],[-seat_x,0],
-            [seat_x,0],[seat_x,front_y],[x1,front_y],[x1,wall]]);
+        linear_extrude(tab_h) polygon(concat(half, [for (p=reverse(half)) [-p.x,p.y]]));
+        // Keep the side tabs tall and the crossbar behind the switch low.
+        translate([0,wall+eps,0]) rotate([90,0,0]) linear_extrude(throat+2*wall+2*eps)
+            polygon([[-side_x,tab_h+1],[-side_x,2.4],[-x1,2.4],[-x1,height],
+                     [x1,height],[x1,2.4],[side_x,2.4],[side_x,tab_h+1]]);
         pair() translate([0,0,floor]) rotate([90,0,0]) linear_extrude(throat)
             polygon([[0,flank(0)],[x1+1,flank(x1+1)],[x1+1,height],[0,height]]);
         translate([0,wall+eps,0]) rotate([90,0,0]) linear_extrude(wall+2*eps)
-            polygon([[-bridge,height+1],[-bridge,6],[-bridge+3,3],
-                     [bridge-3,3],[bridge,6],[bridge,height+1]]);
-        translate([-x1-1,front_y-eps,10.4]) cube([2*x1+2,wall+2*eps,height]);
+            polygon([[-bridge,height+1],[-bridge,4.8],[-bridge+3,1.8],
+                     [bridge-3,1.8],[bridge,4.8],[bridge,height+1]]);
+        translate([-x1-1,front_y-eps,7]) cube([2*x1+2,wall+2*eps,height]);
     }
 }
 
@@ -221,6 +274,7 @@ module xl_body() {
             union() {
                 foot();
                 return_web();
+                bolster();
             }
             lightning();
         }
@@ -290,6 +344,7 @@ module installed_face() {
 }
 
 if (part=="stand") stand();
+else if (part=="bolsters") bolsters();
 else if (part=="fit_test") fit_test();
 else if (part=="dark") dark();
 else if (part=="faces") faces();

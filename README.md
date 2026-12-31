@@ -48,14 +48,16 @@ Swipe to the **Storm chart** to see the last hour in five-minute bars. The dots 
 
 ## Twin Bolt desk stand
 
-The two lightning bolts cradle the **original soldered Flash Bee** at a 22° angle. The switch and USB port stay accessible. Both versions print without supports. The deeper solderless case needs a different stand.
+The two lightning bolts cradle the **original soldered Flash Bee** at a 22° angle. Tapered side bolsters behind the bolts limit sideways rocking while leaving the switch and USB port accessible. Both versions print without supports. The deeper solderless case needs a different stand.
+
+**Already printed the stand?** Add [just the two bolsters](enclosure/twin-bolt/exports/flash-bee-twin-bolt_bolsters.core1.stl) in about 13–14 minutes. The [illustrated instructions](enclosure/twin-bolt/README.md#add-bolsters-to-an-existing-stand) show how they fit.
 
 | Prusa XL · one print | Single extruder · two prints |
 | --- | --- |
 | [![Twin Bolt mockup with solid yellow bolts](enclosure/twin-bolt/views/xl.jpg)](enclosure/twin-bolt/views/xl.jpg) | [![Twin Bolt mockup with yellow faces on dark bolts](enclosure/twin-bolt/views/faces.jpg)](enclosure/twin-bolt/views/faces.jpg) |
 | [XL project](enclosure/twin-bolt/exports/flash-bee-twin-bolt-xl.3mf) · Tool 1 dark, Tool 2 yellow | [Dark stand](enclosure/twin-bolt/exports/flash-bee-twin-bolt_dark.core1.stl) + [yellow faces](enclosure/twin-bolt/exports/flash-bee-twin-bolt_faces.core1.stl) |
 
-These mockups show a simulated reading. The stand passed CAD and slicing checks. Physical fit is still unconfirmed, so try the [10-minute gauge](enclosure/twin-bolt/exports/flash-bee-twin-bolt_fit_test.core1.stl) first.
+These mockups show a simulated reading. The new bolsters have passed CAD and slicing checks and still need a physical fit check. Try the [10-minute gauge](enclosure/twin-bolt/exports/flash-bee-twin-bolt_fit_test.core1.stl) first.
 
 **[Download the complete print kit](enclosure/twin-bolt/Flash-Bee-Twin-Bolt.zip?raw=1)** · [Illustrated print and assembly guide](enclosure/twin-bolt/README.md)
 
